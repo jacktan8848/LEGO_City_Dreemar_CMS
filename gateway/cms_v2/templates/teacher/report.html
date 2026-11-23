@@ -1,0 +1,168 @@
+{% extends "base.html" %}
+{% block title %}Session Report — {{ sess.name }}{% endblock %}
+{% block content %}
+
+<div class="report-header">
+  <h1>Session Report — {{ sess.name }}</h1>
+  <div class="winner-banner winner-{{ 'red' if winner == 'RED TEAM' else ('blue' if winner == 'BLUE TEAM' else 'none') }}">
+    {% if winner == 'IN PROGRESS' %}Session still in progress{% else %}Winner: {{ winner }}{% endif %}
+  </div>
+</div>
+
+<div class="grid grid-2col">
+  <div>
+    <div class="panel">
+      <div class="panel-title">Final Scores</div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Red Team breach</div>
+        <div class="scorebar red slim"><div style="width: {{ state.red_score }}%"></div></div>
+        <div class="scorebar-label">{{ state.red_score }} / 100</div>
+      </div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Blue Team defence</div>
+        <div class="scorebar blue slim"><div style="width: {{ state.blue_score }}%"></div></div>
+        <div class="scorebar-label">{{ state.blue_score }} / 100</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Summary</div>
+      <table class="table">
+        <tr><td>Duration</td><td>{{ duration ~ ' min' if duration is not none else '—' }}</td></tr>
+        <tr><td>Difficulty</td><td>{{ sess.difficulty }}</td></tr>
+        <tr><td>Attacks fired</td><td>{{ stats.attacks }}</td></tr>
+        <tr><td>Defences deployed</td><td>{{ stats.defences }}</td></tr>
+        <tr><td>Hints given</td><td>{{ stats.hints }}</td></tr>
+        <tr><td>TV announcements</td><td>{{ stats.announcements }}</td></tr>
+        <tr><td>Red chat messages</td><td>{{ stats.chat.get('red', 0) }}</td></tr>
+        <tr><td>Blue chat messages</td><td>{{ stats.chat.get('blue', 0) }}</td></tr>
+        <tr><td>Global chat messages</td><td>{{ stats.chat.get('global', 0) }}</td></tr>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Per-Student Breakdown</div>
+      <table class="table">
+        <thead>
+          <tr><th>Student</th><th>Team</th><th>Total actions</th>
+              <th>Successful attacks</th><th>Successful defences</th><th>Hints received</th></tr>
+        </thead>
+        <tbody>
+          {% for b in breakdown %}
+          <tr>
+            <td class="team-{{ b.team }}"><span class="dot"></span>{{ b.display_name or b.username }}</td>
+            <td>{{ b.team }}</td>
+            <td>{{ b.total_actions }}</td>
+            <td>{{ b.attacks if b.team == 'red' else '—' }}</td>
+            <td>{{ b.defences if b.team == 'blue' else '—' }}</td>
+            <td>{{ hint_counts.get(b.team, 0) if b.team in ('red', 'blue') else '—' }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="muted">No students took part.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Blocked Attacks</div>
+      <div class="blocked-stat">
+        <span class="blocked-count">{{ blocked.total }}</span>
+        Red attack{{ '' if blocked.total == 1 else 's' }} stopped by Patch Vulnerability
+      </div>
+      {% if blocked.top %}
+      <div class="muted">Most blocked: {{ blocked.top.display_name or blocked.top.username }}
+        ({{ blocked.top.n }} attempt{{ '' if blocked.top.n == 1 else 's' }})</div>
+      {% elif blocked.total == 0 %}
+      <div class="muted">No attacks were blocked this session.</div>
+      {% endif %}
+    </div>
+
+    <div class="panel ari-panel">
+      <div class="panel-title">ARI Analysis</div>
+      {% if ari.insights %}
+      <ul class="objectives ari-list">
+        {% for line in ari.insights %}<li>{{ line }}</li>{% endfor %}
+      </ul>
+      {% else %}
+      <div class="muted">Not enough battle data to analyse.</div>
+      {% endif %}
+      {% if ari.suggestions %}
+      <div class="panel-title" style="margin-top: 0.8rem;">Suggested Improvement Areas (auto-generated)</div>
+      <ul class="objectives ari-list">
+        {% for line in ari.suggestions %}<li>{{ line }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Learning Outcomes</div>
+      {% if can_edit_notes %}
+      <form id="notes-form" class="stack-form">
+        <textarea id="report-notes" rows="6" maxlength="5000"
+          placeholder="What did the class learn? Key moments, what worked, what to revisit next time…">{{ sess.report_notes or '' }}</textarea>
+        <div class="panel-title">Suggested improvement areas</div>
+        <textarea id="improvement-notes" rows="4" maxlength="5000"
+          placeholder="Skills or topics for the class to work on before the next battle…">{{ sess.improvement_notes or '' }}</textarea>
+        <div class="btn-row">
+          <button class="btn btn-primary" type="submit">Save notes</button>
+          <span class="muted" id="notes-status"></span>
+        </div>
+      </form>
+      {% else %}
+        {% if sess.report_notes %}
+        <div class="notes-text">{{ sess.report_notes }}</div>
+        {% else %}
+        <div class="muted">No learning outcomes recorded yet.</div>
+        {% endif %}
+        {% if sess.improvement_notes %}
+        <div class="panel-title" style="margin-top: 0.8rem;">Suggested improvement areas</div>
+        <div class="notes-text">{{ sess.improvement_notes }}</div>
+        {% endif %}
+      {% endif %}
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Participants</div>
+      <ul class="participant-list">
+        {% for p in participants %}
+        <li class="team-{{ p.team }}"><span class="dot"></span>{{ p.display_name or p.username }} <em>{{ p.team }}</em></li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Timeline</div>
+    <div class="feed feed-tall report-timeline">
+      {% for e in events %}
+      <div class="feed-item feed-{{ e.event_type }}">
+        <span class="feed-ts">{{ e.ts }}</span>
+        <strong>{{ e.display_name or e.username or 'system' }}</strong>
+        — {{ e.action.replace('_', ' ') }}
+        {% if e.detail and not e.detail.startswith('{') %}<em>({{ e.detail }})</em>{% endif %}
+      </div>
+      {% else %}
+      <div class="muted">No events recorded.</div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+{% if can_edit_notes %}
+<script>
+document.getElementById("notes-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiPost(`/api/sessions/{{ sess.id }}/notes`, {
+    notes: document.getElementById("report-notes").value,
+    improvements: document.getElementById("improvement-notes").value,
+  });
+  const status = document.getElementById("notes-status");
+  status.textContent = res.ok ? "Saved" : (res.error || "Save failed");
+  setTimeout(() => { status.textContent = ""; }, 3000);
+});
+</script>
+{% endif %}
+{% endblock %}

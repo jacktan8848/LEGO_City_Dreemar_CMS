@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}Administration — Training Console{% endblock %}
+{% block content %}
+
+<h1>Platform Administration</h1>
+<p class="muted">Manage user accounts and review all sessions and history. You also have access to every Teacher page.</p>
+
+<div class="grid grid-2col">
+  <div class="panel">
+    <div class="panel-title">Create an Account (Any Role)</div>
+    <form id="create-user-form" class="stack-form">
+      <input id="u-username" maxlength="40" placeholder="Username" required autocapitalize="none">
+      <input id="u-display" maxlength="60" placeholder="Display name (optional)">
+      <input id="u-password" type="password" minlength="4" placeholder="Password" required>
+      <select id="u-role">
+        {% for r in creatable_roles %}
+        <option value="{{ r }}">{{ r.replace('_', ' ') }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-primary" type="submit">Create user</button>
+    </form>
+
+    <div class="panel-title" style="margin-top: 1.5rem;">All Users</div>
+    <table class="table">
+      <thead><tr><th>Username</th><th>Role</th><th></th></tr></thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td>{{ u.username }} <em class="muted">{{ u.display_name }}</em></td>
+          <td><span class="badge role-badge-{{ u.role }}">{{ u.role.replace('_', ' ') }}</span></td>
+          <td class="actions">
+            <button class="btn btn-sm btn-ghosted" data-reset-pw="{{ u.id }}" data-name="{{ u.username }}">Reset password</button>
+            {% if u.id != session.user_id %}
+            <button class="btn btn-sm btn-danger" data-delete-user="{{ u.id }}" data-name="{{ u.username }}">Delete</button>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">All Sessions</div>
+    <table class="table">
+      <thead><tr><th>Name</th><th>Status</th><th>Created</th><th></th></tr></thead>
+      <tbody>
+        {% for s in sessions %}
+        <tr>
+          <td>{{ s.name }}</td>
+          <td><span class="badge badge-status status-{{ s.status }}">{{ s.status }}</span></td>
+          <td class="muted">{{ s.created_at }}</td>
+          <td class="actions">
+            <a class="btn btn-sm btn-ghosted" href="{{ url_for('teacher_sessions', session_id=s.id) }}">Manage</a>
+            <a class="btn btn-sm btn-ghosted" href="{{ url_for('report', session_id=s.id) }}">Report</a>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">No sessions yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById("create-user-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await apiPost("/api/users", {
+    username: document.getElementById("u-username").value.trim(),
+    display_name: document.getElementById("u-display").value.trim(),
+    password: document.getElementById("u-password").value,
+    role: document.getElementById("u-role").value,
+  });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+});
+
+document.querySelectorAll("[data-delete-user]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    if (!confirm(`Delete user "${btn.dataset.name}"?`)) return;
+    const res = await apiPost(`/api/users/${btn.dataset.deleteUser}/delete`, {});
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
+
+document.querySelectorAll("[data-reset-pw]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const password = prompt(`New password for "${btn.dataset.name}" (min 4 characters):`);
+    if (!password) return;
+    const res = await apiPost(`/api/users/${btn.dataset.resetPw}/password`, { password });
+    if (res.ok) toast(`Password reset for ${btn.dataset.name}`, "ok");
+    else toast(res.error, "error");
+  });
+});
+</script>
+{% endblock %}

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Lego City Training Console{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="role-{{ session.get('role', 'anon') }}">
+
+{% if session.get('user_id') %}
+<nav class="topnav">
+  <div class="brand">Lego City Training <span>Cyber War Games · Teaching Console</span></div>
+  <div class="navlinks">
+    {% if session.role in ('teacher', 'dreemar_admin') %}
+      <a href="{{ url_for('teacher_dashboard') }}">Live Dashboard</a>
+      <a href="{{ url_for('teacher_sessions') }}">Sessions</a>
+      <a href="{{ url_for('teacher_users') }}">Users</a>
+      <a href="{{ url_for('teacher_placements') }}">AR Placements</a>
+    {% endif %}
+    {% if session.role == 'dreemar_admin' %}
+      <a href="{{ url_for('admin_dashboard') }}">Administration</a>
+    {% endif %}
+    {% if session.role == 'red_team' %}<a href="{{ url_for('red_dashboard') }}">Attack Panel</a>{% endif %}
+    {% if session.role == 'blue_team' %}<a href="{{ url_for('blue_dashboard') }}">Defence Panel</a>{% endif %}
+    {% if session.role == 'rogue_admin' %}<a href="{{ url_for('rogue_dashboard') }}">Scenario Control</a>{% endif %}
+  </div>
+  <div class="navuser">
+    <a class="userchip" href="{{ url_for('account') }}" title="My account">{{ session.display_name }} <em>{{ session.role.replace('_', ' ') }}</em></a>
+    <a class="btn btn-ghost btn-sm" href="{{ url_for('logout') }}">Logout</a>
+  </div>
+</nav>
+{% endif %}
+
+<div id="announce-banner" class="announce-banner hidden"></div>
+<div id="toast" class="toast hidden"></div>
+
+<main class="container">
+  {% block content %}{% endblock %}
+</main>
+
+<script src="{{ url_for('static', filename='socketio.min.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

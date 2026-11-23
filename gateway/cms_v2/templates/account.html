@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}My Account — Training Console{% endblock %}
+{% block content %}
+
+<h1>My Account</h1>
+
+<div class="grid grid-2col">
+  <div class="panel">
+    <div class="panel-title">Change My Password</div>
+    <form id="password-form" class="stack-form">
+      <input id="pw-current" type="password" placeholder="Current password" required>
+      <input id="pw-new" type="password" minlength="4" placeholder="New password" required>
+      <input id="pw-confirm" type="password" minlength="4" placeholder="Repeat new password" required>
+      <button class="btn btn-primary" type="submit">Change password</button>
+    </form>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Signed In As</div>
+    <p>{{ session.display_name }} <em>({{ session.username }} — {{ session.role.replace('_', ' ') }})</em></p>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById("password-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const current = document.getElementById("pw-current").value;
+  const nw = document.getElementById("pw-new").value;
+  if (nw !== document.getElementById("pw-confirm").value) {
+    toast("New passwords do not match", "error");
+    return;
+  }
+  const res = await apiPost("/api/me/password", { current, new: nw });
+  if (res.ok) {
+    toast("Password changed", "ok");
+    document.querySelectorAll("#password-form input").forEach((i) => (i.value = ""));
+  } else {
+    toast(res.error, "error");
+  }
+});
+</script>
+{% endblock %}

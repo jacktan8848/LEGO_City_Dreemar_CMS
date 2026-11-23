@@ -1,0 +1,51 @@
+# ============================================================
+#  Excluded per owner decision — pushed to separate repositories
+# ============================================================
+# Unity AR project (handled in its own remote repo)
+/UnityProject/
+# Original vendor CMS — must not be uploaded, kept read-only locally
+/gateway/cms/
+
+# ============================================================
+#  Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ============================================================
+#  Node (gateway mock emitter)
+# ============================================================
+node_modules/
+
+# ============================================================
+#  Runtime / secrets — never commit (auto-created on first run)
+# ============================================================
+*.db
+*.sqlite
+*.sqlite3
+.secret_key
+*.pem
+*.key
+*.p12
+.env
+
+# Runtime logs
+logs/
+*.log
+
+# Uploaded Unity placement files (runtime data; the folder is auto-created)
+gateway/cms_v2/placements/
+
+# ============================================================
+#  OS / editor cruft
+# ============================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.idea/
+.vscode/

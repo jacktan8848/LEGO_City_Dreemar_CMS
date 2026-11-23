@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}Blue Team Workspace — Defence Tasks{% endblock %}
+{% block content %}
+
+{% if not sess %}
+<div class="waiting-wrap">
+  <div class="panel waiting-panel">
+    <h1 class="accent-blue">Blue Team Workspace</h1>
+    <p>Your session has not started yet. Please wait here — your trainer will assign your team shortly.</p>
+    <div class="pulse-dot blue"></div>
+  </div>
+</div>
+<script>window.CMS = {{ boot | tojson }};</script>
+{% else %}
+
+<div class="dash-header">
+  <div>
+    <h1 class="accent-blue">Blue Team · Defence Workspace</h1>
+    <div class="session-line">
+      Session: <strong>{{ sess.name }}</strong>
+      <span class="badge badge-status" id="session-status">{{ sess.status }}</span>
+    </div>
+  </div>
+  <div class="chips">
+    <div class="timer-chip">Time remaining&nbsp; <span id="timer-display">--:--</span></div>
+    <div class="severity-chip">Current severity&nbsp; <span id="severity-badge" class="sev sev-{{ boot.state.severity }}">{{ boot.state.severity }}</span></div>
+  </div>
+</div>
+
+<div class="grid grid-dash">
+  <div class="col-main">
+
+    <div class="panel">
+      <div class="panel-title">Mission Briefing</div>
+      <ul class="objectives objectives-blue">
+        <li>Keep the city's <strong>power grid</strong> and <strong>water supply</strong> systems online.</li>
+        <li>Hold the Red Team's breach score <strong>below 100</strong> until the session ends.</li>
+        <li>Respond quickly — an undefended attack keeps scoring against you every few seconds.</li>
+      </ul>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">System Status
+        <span id="patch-badge" class="badge patch-badge hidden">Patch active <span id="patch-secs"></span></span>
+      </div>
+      <div class="status-cards">
+        <div class="status-card" id="power-card" data-status="{{ boot.state.power_status }}">
+          <div class="status-icon">⚡</div>
+          <div class="status-name">Power Grid</div>
+          <div class="status-value" id="power-status">{{ boot.state.power_status.replace('_', ' ') }}</div>
+        </div>
+        <div class="status-card" id="water-card" data-status="{{ boot.state.water_status }}">
+          <div class="status-icon">💧</div>
+          <div class="status-name">Water Supply</div>
+          <div class="status-value" id="water-status">{{ boot.state.water_status.replace('_', ' ') }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Protection Score</div>
+      <div class="scorebar-wrap">
+        <div class="scorebar blue"><div id="blue-bar" style="width: {{ boot.state.blue_score }}%"></div></div>
+        <div class="scorebar-label"><span id="blue-score">{{ boot.state.blue_score }}</span> / 100</div>
+      </div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Enemy breach progress</div>
+        <div class="scorebar red slim"><div id="red-bar" style="width: {{ boot.state.red_score }}%"></div></div>
+        <div class="scorebar-label"><span id="red-score">{{ boot.state.red_score }}</span> / 100</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Available Defence Actions</div>
+      <div class="btn-grid">
+        {% for t in tools %}
+        <button class="btn btn-defence {{ t.cls }}" data-defence="{{ t.action }}">{{ t.label }}</button>
+        {% endfor %}
+      </div>
+      {% if tools | length < 10 %}
+      <div class="hintline">Your trainer has enabled {{ tools | length }} of 10 available tools for this session.</div>
+      {% endif %}
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Activity Timeline</div>
+      <div class="feed" id="event-feed"></div>
+    </div>
+  </div>
+
+  <div class="col-side">
+    <div class="panel hint-panel hidden" id="hint-panel">
+      <div class="panel-title">Hint from your trainer</div>
+      <div id="hint-text"></div>
+    </div>
+    {% include "_chat.html" %}
+  </div>
+</div>
+
+<script>window.CMS = {{ boot | tojson }};</script>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+if (CMS.sessionId) {
+  initDashboard();
+  document.querySelectorAll("[data-defence]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      deploying(btn, 2);
+      const res = await apiPost("/api/defence", { action: btn.dataset.defence });
+      if (!res.ok) toast(res.error || "Defence failed", "error");
+      else if (res.warning) toast(res.warning, "warn");
+    });
+  });
+} else {
+  waitForSession();
+}
+</script>
+{% endblock %}

@@ -1,0 +1,265 @@
+{% extends "base.html" %}
+{% block title %}Sessions — Training Console{% endblock %}
+{% block content %}
+
+<h1>Sessions</h1>
+
+<div class="grid grid-2col">
+  <div>
+    <div class="panel">
+      <div class="panel-title">Create a Session</div>
+      <form id="create-session-form" class="stack-form">
+        <input id="new-session-name" maxlength="80" placeholder="Session name (e.g. Wednesday Class 10B)" required>
+        <div class="btn-row">
+          <label>Difficulty
+            <select id="new-session-difficulty">
+              <option value="easy">Easy</option>
+              <option value="medium" selected>Medium</option>
+              <option value="hard">Hard</option>
+            </select>
+          </label>
+          <label>Time limit
+            <input id="new-session-timelimit" type="number" min="1" max="600" placeholder="none"> min
+          </label>
+        </div>
+        <div class="btn-row">
+          <label>Max simultaneous targets
+            <select id="new-session-maxtargets">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+            </select>
+          </label>
+          <label>Tools per team
+            <input id="new-session-tools" type="number" min="3" max="11" value="11">
+          </label>
+        </div>
+        <div class="btn-row">
+          <label>Security strength
+            <select id="new-session-security">
+              <option value="1">Weak</option>
+              <option value="2" selected>Normal</option>
+              <option value="3">Strong</option>
+            </select>
+          </label>
+          <label>Recovery speed
+            <select id="new-session-recovery">
+              <option value="1">Slow</option>
+              <option value="2" selected>Normal</option>
+              <option value="3">Fast</option>
+            </select>
+          </label>
+          <label>Hint budget
+            <input id="new-session-hints" type="number" min="1" max="50" placeholder="unlimited">
+          </label>
+          <label>ARI
+            <select id="new-session-ari">
+              <option value="0">Off</option>
+              <option value="1" selected>Advise</option>
+              <option value="2">Assist</option>
+            </select>
+          </label>
+          <button class="btn btn-primary" type="submit">Create</button>
+        </div>
+        <div class="hintline">Leave time limit empty for no limit — Blue wins if Red is below 100 when it expires.
+          Security strength scales Blue's defence effects; recovery speed scales restore/recover/emergency actions;
+          hint budget caps hints per session (blank = unlimited).</div>
+      </form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">All Sessions</div>
+      <table class="table">
+        <thead><tr><th>Name</th><th>Status</th><th>Difficulty</th><th></th></tr></thead>
+        <tbody>
+          {% for s in sessions %}
+          <tr class="{{ 'row-selected' if selected and selected.id == s.id }}">
+            <td>{{ s.name }}</td>
+            <td><span class="badge badge-status status-{{ s.status }}">{{ s.status }}</span></td>
+            <td>{{ s.difficulty }}</td>
+            <td class="actions">
+              <a class="btn btn-sm btn-ghosted" href="{{ url_for('teacher_sessions', session_id=s.id) }}">Manage</a>
+              <a class="btn btn-sm btn-ghosted" href="{{ url_for('teacher_dashboard', session_id=s.id) }}">Dashboard</a>
+              {% if s.status == 'ended' %}
+              <a class="btn btn-sm btn-ghosted" href="{{ url_for('report', session_id=s.id) }}">Report</a>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="4" class="muted">No sessions yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div>
+    {% if selected %}
+    <div class="panel">
+      <div class="panel-title">Manage: {{ selected.name }}
+        <span class="badge badge-status status-{{ selected.status }}">{{ selected.status }}</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" data-session-status="active">Start / Resume</button>
+        <button class="btn btn-ghosted" data-session-status="paused">Pause</button>
+        <button class="btn btn-danger" data-session-status="ended" data-confirm="End the session?">End</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Scenario Parameters <em class="muted">(can be changed mid-battle)</em></div>
+      <div class="btn-row">
+        <label>Difficulty
+          <select id="param-difficulty">
+            <option value="easy"   {{ 'selected' if selected.difficulty == 'easy' }}>Easy</option>
+            <option value="medium" {{ 'selected' if selected.difficulty == 'medium' }}>Medium</option>
+            <option value="hard"   {{ 'selected' if selected.difficulty == 'hard' }}>Hard</option>
+          </select>
+        </label>
+        <label>Max targets
+          <select id="param-maxtargets">
+            {% for n in (1, 2, 3) %}
+            <option value="{{ n }}" {{ 'selected' if (selected.max_simultaneous_targets or 3) == n }}>{{ n }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Tools per team
+          <input id="param-tools" type="number" min="3" max="11" value="{{ selected.tools_per_team or 11 }}">
+        </label>
+      </div>
+      <div class="btn-row">
+        <label>Security strength
+          <select id="param-security">
+            {% for n, lbl in ((1, 'Weak'), (2, 'Normal'), (3, 'Strong')) %}
+            <option value="{{ n }}" {{ 'selected' if (selected.security_strength or 2) == n }}>{{ lbl }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Recovery speed
+          <select id="param-recovery">
+            {% for n, lbl in ((1, 'Slow'), (2, 'Normal'), (3, 'Fast')) %}
+            <option value="{{ n }}" {{ 'selected' if (selected.recovery_speed or 2) == n }}>{{ lbl }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Hint budget
+          <input id="param-hints" type="number" min="1" max="50" placeholder="unlimited"
+                 value="{{ selected.hint_budget if selected.hint_budget is not none }}">
+        </label>
+        <label>ARI
+          <select id="param-ari">
+            {% for n, lbl in ((0, 'Off'), (1, 'Advise'), (2, 'Assist')) %}
+            <option value="{{ n }}" {{ 'selected' if (selected.ari_level if selected.ari_level is not none else 1) == n }}>{{ lbl }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <button class="btn btn-primary" id="apply-params">Apply</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Participants</div>
+      <table class="table">
+        <tbody>
+          {% for p in participants %}
+          <tr>
+            <td class="team-{{ p.team }}"><span class="dot"></span>{{ p.display_name or p.username }}</td>
+            <td>{{ p.team }}</td>
+            <td class="actions">
+              <button class="btn btn-sm btn-ghosted" data-assign="{{ p.user_id }}:red">Red</button>
+              <button class="btn btn-sm btn-ghosted" data-assign="{{ p.user_id }}:blue">Blue</button>
+              <button class="btn btn-sm btn-ghosted" data-assign="{{ p.user_id }}:observer">Observer</button>
+              <button class="btn btn-sm btn-danger" data-assign="{{ p.user_id }}:remove">Remove</button>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td class="muted">Nobody assigned yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Add Students</div>
+      <table class="table">
+        <tbody>
+          {% for u in students %}
+          <tr>
+            <td>{{ u.display_name or u.username }} <em class="muted">{{ u.role.replace('_', ' ') }}</em></td>
+            <td class="actions">
+              <button class="btn btn-sm btn-ghosted accent-red-btn" data-assign="{{ u.id }}:red">To Red</button>
+              <button class="btn btn-sm btn-ghosted accent-blue-btn" data-assign="{{ u.id }}:blue">To Blue</button>
+              <button class="btn btn-sm btn-ghosted" data-assign="{{ u.id }}:observer">To Observer</button>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td class="muted">All student accounts are assigned (or none exist — <a href="{{ url_for('teacher_users') }}">create some</a>).</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="panel">
+      <div class="panel-title">Manage a Session</div>
+      <p class="muted">Select a session on the left to assign teams, change difficulty and control its status.</p>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById("create-session-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("new-session-name").value.trim();
+  const difficulty = document.getElementById("new-session-difficulty").value;
+  const tl = document.getElementById("new-session-timelimit").value.trim();
+  const hb = document.getElementById("new-session-hints").value.trim();
+  const res = await apiPost("/api/sessions", {
+    name, difficulty, time_limit_minutes: tl === "" ? null : parseInt(tl),
+    max_simultaneous_targets: parseInt(document.getElementById("new-session-maxtargets").value),
+    tools_per_team: parseInt(document.getElementById("new-session-tools").value),
+    security_strength: parseInt(document.getElementById("new-session-security").value),
+    recovery_speed: parseInt(document.getElementById("new-session-recovery").value),
+    hint_budget: hb === "" ? null : parseInt(hb),
+    ari_level: parseInt(document.getElementById("new-session-ari").value),
+  });
+  if (res.ok) location.href = `/teacher/sessions?session_id=${res.session_id}`;
+  else toast(res.error, "error");
+});
+
+{% if selected %}
+const SID = {{ selected.id }};
+
+document.querySelectorAll("[data-session-status]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    if (btn.dataset.confirm && !confirm(btn.dataset.confirm)) return;
+    const res = await apiPost(`/api/sessions/${SID}/status`, { status: btn.dataset.sessionStatus });
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
+
+document.getElementById("apply-params").onclick = async () => {
+  const hb = document.getElementById("param-hints").value.trim();
+  const res = await apiPost(`/api/sessions/${SID}/params`, {
+    difficulty: document.getElementById("param-difficulty").value,
+    max_simultaneous_targets: parseInt(document.getElementById("param-maxtargets").value),
+    tools_per_team: parseInt(document.getElementById("param-tools").value),
+    security_strength: parseInt(document.getElementById("param-security").value),
+    recovery_speed: parseInt(document.getElementById("param-recovery").value),
+    hint_budget: hb === "" ? null : parseInt(hb),
+    ari_level: parseInt(document.getElementById("param-ari").value),
+  });
+  if (res.ok) toast("Scenario parameters updated", "ok"); else toast(res.error, "error");
+};
+
+document.querySelectorAll("[data-assign]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const [user_id, team] = btn.dataset.assign.split(":");
+    const res = await apiPost(`/api/sessions/${SID}/assign`, { user_id: parseInt(user_id), team });
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
+{% endif %}
+</script>
+{% endblock %}

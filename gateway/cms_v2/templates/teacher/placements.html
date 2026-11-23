@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% block title %}AR Point Placements — Training Console{% endblock %}
+{% block content %}
+
+<h1>AR Point Placements</h1>
+<p class="muted">
+  Upload the Unity L5 marker-relative placement file
+  (<code>lego_city_placements.json</code>). Poses are stored relative to each
+  scanned marker image, so an iPad can reproduce the effects by re-scanning the
+  same markers. The CMS stores and versions the file; it never rewrites the pose data.
+</p>
+
+<div class="grid grid-2col">
+
+  <div class="panel">
+    <div class="panel-title">Upload placement file</div>
+    <label id="dropzone" class="upload-drop" for="file-input">
+      <strong>Drag &amp; drop a .json file here</strong>
+      <span class="muted">or click to browse · max {{ max_mb }} MB · marker-relative placement JSON only</span>
+      <input id="file-input" type="file" accept=".json,application/json">
+    </label>
+    <div id="upload-status" class="hintline"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Current active placement</div>
+    {% if active %}
+    <div class="meta-grid">
+      <div class="meta-cell"><span class="meta-label">File</span>{{ active.original_filename }}</div>
+      <div class="meta-cell"><span class="meta-label">Schema / Revision</span>v{{ active.version }} / r{{ active.revision if active.revision is not none else '—' }}</div>
+      <div class="meta-cell"><span class="meta-label">Source</span>{{ active.source or '—' }}</div>
+      <div class="meta-cell"><span class="meta-label">Scene</span>{{ active.scene_name or '—' }}</div>
+      <div class="meta-cell"><span class="meta-label">Coordinate space</span>{{ active.coordinate_space or '—' }}</div>
+      <div class="meta-cell"><span class="meta-label">Exported (UTC)</span>{{ active.exported_at_utc or '—' }}</div>
+    </div>
+    {% set covered = active.point_ids.split(',') if active.point_ids else [] %}
+    <div class="panel-title" style="margin-top:1rem;">Point coverage ({{ covered|length }}/10)</div>
+    <div class="point-tags">
+      {% for pid in point_ids %}
+      <span class="point-tag {{ 'covered' if pid in covered else 'missing' }}">{{ pid }}{{ ' ✓' if pid in covered else ' · missing' }}</span>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">No active placement yet. Upload a file and mark it active.</p>
+    {% endif %}
+  </div>
+
+</div>
+
+<div class="panel" style="margin-top:1.25rem;">
+  <div class="panel-title">Uploaded versions</div>
+  {% if files %}
+  <table class="table">
+    <thead>
+      <tr>
+        <th>File</th><th>Schema/Rev</th><th>Source</th><th>Points</th>
+        <th>Uploaded by</th><th>Uploaded</th><th>Status</th><th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in files %}
+      <tr class="{{ 'row-selected' if f.is_active else '' }}">
+        <td>{{ f.original_filename }}<br><span class="muted" style="font-size:0.75rem;">{{ f.point_count }} point(s) · {{ '%.1f'|format(f.file_size/1024) }} KB</span></td>
+        <td>v{{ f.version }} / r{{ f.revision if f.revision is not none else '—' }}</td>
+        <td>{{ f.source or '—' }}</td>
+        <td style="max-width:230px;">
+          <div class="point-tags">
+            {% for pid in (f.point_ids.split(',') if f.point_ids else []) %}
+            <span class="point-tag covered">{{ pid }}</span>
+            {% endfor %}
+          </div>
+        </td>
+        <td>{{ f.uploader_name or '—' }}</td>
+        <td>{{ f.uploaded_at }}</td>
+        <td>
+          {% if f.is_active %}<span class="badge badge-status status-active">Active</span>
+          {% else %}<span class="badge">Inactive</span>{% endif %}
+        </td>
+        <td class="actions">
+          {% if not f.is_active %}
+          <button class="btn btn-sm btn-primary" data-activate="{{ f.id }}">Set active</button>
+          {% endif %}
+          <a class="btn btn-sm btn-ghosted" href="{{ url_for('api_placement_download', file_id=f.id) }}">Download</a>
+          <button class="btn btn-sm btn-danger" data-delete="{{ f.id }}" data-name="{{ f.original_filename }}">Delete</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No placement files uploaded yet.</p>
+  {% endif %}
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+const input = document.getElementById("file-input");
+const dropzone = document.getElementById("dropzone");
+const statusEl = document.getElementById("upload-status");
+
+async function uploadFile(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith(".json")) {
+    toast("Only .json placement files are accepted", "error");
+    return;
+  }
+  statusEl.textContent = "Uploading and validating…";
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const r = await fetch("{{ url_for('api_placement_upload') }}", { method: "POST", body: fd });
+    const res = await r.json();
+    if (res.ok) {
+      statusEl.textContent = "";
+      toast(`Uploaded ${res.point_count} point(s): ${res.point_ids}`, "ok");
+      setTimeout(() => location.reload(), 700);
+    } else {
+      statusEl.textContent = "";
+      toast(res.error || "Upload failed", "error");
+    }
+  } catch (e) {
+    statusEl.textContent = "";
+    toast("Network error — is the CMS server running?", "error");
+  }
+}
+
+input.addEventListener("change", () => uploadFile(input.files[0]));
+["dragenter", "dragover"].forEach(ev =>
+  dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.add("dragover"); }));
+["dragleave", "drop"].forEach(ev =>
+  dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.remove("dragover"); }));
+dropzone.addEventListener("drop", e => uploadFile(e.dataTransfer.files[0]));
+
+document.querySelectorAll("[data-activate]").forEach(btn =>
+  btn.addEventListener("click", async () => {
+    const res = await apiPost(`/api/placements/${btn.dataset.activate}/activate`, {});
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  }));
+
+document.querySelectorAll("[data-delete]").forEach(btn =>
+  btn.addEventListener("click", async () => {
+    if (!confirm(`Delete placement file "${btn.dataset.name}"? This cannot be undone.`)) return;
+    const res = await apiPost(`/api/placements/${btn.dataset.delete}/delete`, {});
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  }));
+</script>
+{% endblock %}

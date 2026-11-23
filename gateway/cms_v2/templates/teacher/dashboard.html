@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+{% block title %}Teacher — Live Session Dashboard{% endblock %}
+{% block content %}
+
+{% if not sess %}
+<div class="waiting-wrap">
+  <div class="panel waiting-panel">
+    <h1>Live Session Dashboard</h1>
+    <p>No active session. <a href="{{ url_for('teacher_sessions') }}">Create a session</a> to get started.</p>
+  </div>
+</div>
+<script>window.CMS = {{ boot | tojson }};</script>
+{% else %}
+
+<div class="dash-header">
+  <div>
+    <h1>Live Session · {{ sess.name }}</h1>
+    <div class="session-line">
+      <span class="badge badge-status" id="session-status">{{ sess.status }}</span>
+      <span class="badge">Difficulty: {{ sess.difficulty }}</span>
+      <span class="badge">Hints used: <span id="stat-hints">{{ boot.hintsGiven }}</span></span>
+      <span class="badge">Announcements: <span id="stat-announcements">{{ boot.announcementsMade }}</span></span>
+      <span id="patch-badge" class="badge patch-badge hidden">Patch active <span id="patch-secs"></span></span>
+      <a href="{{ url_for('teacher_sessions', session_id=sess.id) }}">Manage session →</a>
+    </div>
+  </div>
+  <div class="chips">
+    <div class="timer-chip">Participants online&nbsp; <span id="online-count">0</span></div>
+    <div class="timer-chip">Time remaining&nbsp; <span id="timer-display">--:--</span></div>
+    <div class="severity-chip">Current severity&nbsp; <span id="severity-badge" class="sev sev-{{ boot.state.severity }}">{{ boot.state.severity }}</span></div>
+  </div>
+</div>
+
+<div class="grid grid-dash">
+  <div class="col-main">
+
+    <div class="panel">
+      <div class="panel-title">Score Overview</div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Red Team breach progress</div>
+        <div class="scorebar red slim"><div id="red-bar" style="width: {{ boot.state.red_score }}%"></div></div>
+        <div class="scorebar-label"><span id="red-score">{{ boot.state.red_score }}</span> / 100</div>
+      </div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Blue Team defence score</div>
+        <div class="scorebar blue slim"><div id="blue-bar" style="width: {{ boot.state.blue_score }}%"></div></div>
+        <div class="scorebar-label"><span id="blue-score">{{ boot.state.blue_score }}</span> / 100</div>
+      </div>
+      <div class="status-cards">
+        <div class="status-card" id="power-card" data-status="{{ boot.state.power_status }}">
+          <div class="status-icon">⚡</div>
+          <div class="status-name">Power Grid</div>
+          <div class="status-value" id="power-status">{{ boot.state.power_status.replace('_', ' ') }}</div>
+        </div>
+        <div class="status-card" id="water-card" data-status="{{ boot.state.water_status }}">
+          <div class="status-icon">💧</div>
+          <div class="status-name">Water Supply</div>
+          <div class="status-value" id="water-status">{{ boot.state.water_status.replace('_', ' ') }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Session Controls</div>
+      <div class="btn-row">
+        <button class="btn btn-primary" data-session-status="active">Start / Resume</button>
+        <button class="btn btn-ghosted" data-session-status="paused">Pause</button>
+        <button class="btn btn-danger" data-session-status="ended" data-confirm="End the session? This finalises the battle and generates the report.">End session</button>
+        <a class="btn btn-ghosted" href="{{ url_for('report', session_id=sess.id) }}">View report</a>
+      </div>
+      <div class="btn-row">
+        <label>Red score <input type="number" id="override-red" min="0" max="100" value="{{ boot.state.red_score }}"></label>
+        <label>Blue score <input type="number" id="override-blue" min="0" max="100" value="{{ boot.state.blue_score }}"></label>
+        <button class="btn btn-ghosted" id="set-scores">Apply scores</button>
+        <button class="btn btn-ghosted" id="reset-scores">Reset to 0/0</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">City-wide Announcement</div>
+      <form id="announce-form" class="stack-form">
+        <input id="announce-text" maxlength="200" placeholder="Type an announcement for all participants…" required>
+        <div class="btn-row">
+          <select id="announce-severity">
+            <option>LOW</option><option selected>MEDIUM</option><option>HIGH</option><option>CRITICAL</option>
+          </select>
+          <button class="btn btn-primary" type="submit">Broadcast to city</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Send a Hint to a Team</div>
+      <form id="hint-form" class="stack-form">
+        <input id="hint-message" maxlength="300" placeholder="Type a private hint…" required>
+        <div class="btn-row">
+          <select id="hint-team"><option value="red">→ Red Team</option><option value="blue">→ Blue Team</option></select>
+          <button class="btn btn-primary" type="submit">Send hint</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Activity Timeline</div>
+      <div class="feed feed-tall" id="event-feed">
+        {% for e in events %}
+        <div class="feed-item feed-{{ e.event_type }}">
+          <span class="feed-ts">{{ e.ts }}</span>
+          {{ e.display_name or e.username or 'system' }} — {{ e.action.replace('_', ' ') }}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-side">
+    {% include "_ari.html" %}
+    <div class="panel">
+      <div class="panel-title">Participants</div>
+      <ul class="participant-list">
+        {% for p in participants %}
+        <li class="team-{{ p.team }}" data-user-id="{{ p.user_id }}"><span class="dot"></span>{{ p.display_name or p.username }} <em>{{ p.team }}</em><span class="online-dot" title="online status"></span></li>
+        {% else %}
+        <li class="muted">No students assigned yet — <a href="{{ url_for('teacher_sessions', session_id=sess.id) }}">assign now</a></li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% include "_chat.html" %}
+  </div>
+</div>
+
+<script>window.CMS = {{ boot | tojson }};</script>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+if (CMS.sessionId) {
+  initDashboard();
+
+  document.querySelectorAll("[data-session-status]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (btn.dataset.confirm && !confirm(btn.dataset.confirm)) return;
+      const res = await apiPost(`/api/sessions/${CMS.sessionId}/status`, { status: btn.dataset.sessionStatus });
+      if (!res.ok) toast(res.error, "error");
+      else if (btn.dataset.sessionStatus === "ended") {
+        setTimeout(() => location.href = `/report/${CMS.sessionId}`, 800);
+      }
+    });
+  });
+
+  document.getElementById("set-scores").onclick = async () => {
+    const red = document.getElementById("override-red").value;
+    const blue = document.getElementById("override-blue").value;
+    const res = await apiPost(`/api/sessions/${CMS.sessionId}/scores`, { red, blue });
+    if (!res.ok) toast(res.error, "error");
+  };
+  document.getElementById("reset-scores").onclick = async () => {
+    const res = await apiPost(`/api/sessions/${CMS.sessionId}/scores`, { red: 0, blue: 0 });
+    if (!res.ok) toast(res.error, "error");
+  };
+
+  document.getElementById("announce-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = document.getElementById("announce-text").value.trim();
+    const severity = document.getElementById("announce-severity").value;
+    const res = await apiPost("/api/announce", { text, severity, session_id: CMS.sessionId });
+    if (res.ok) { document.getElementById("announce-text").value = ""; toast("Announcement broadcast", "ok"); }
+    else toast(res.error, "error");
+  });
+
+  document.getElementById("hint-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const message = document.getElementById("hint-message").value.trim();
+    const team = document.getElementById("hint-team").value;
+    const res = await apiPost("/api/hint", { team, message, session_id: CMS.sessionId });
+    if (res.ok) { document.getElementById("hint-message").value = ""; toast("Hint sent", "ok"); }
+    else toast(res.error, "error");
+  });
+}
+</script>
+{% endblock %}

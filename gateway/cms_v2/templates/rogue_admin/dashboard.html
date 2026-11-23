@@ -1,0 +1,235 @@
+{% extends "base.html" %}
+{% block title %}Scenario Controller — Console{% endblock %}
+{% block content %}
+
+{% if not sess %}
+<div class="waiting-wrap">
+  <div class="panel waiting-panel">
+    <h1 class="accent-purple">Scenario Controller</h1>
+    <p>No active session yet. Waiting for a trainer to create one…</p>
+    <div class="pulse-dot purple"></div>
+  </div>
+</div>
+<script>window.CMS = {{ boot | tojson }};</script>
+{% else %}
+
+<div class="dash-header">
+  <div>
+    <h1 class="accent-purple">Scenario Control · {{ sess.name }}</h1>
+    <div class="session-line">
+      Session: <strong>{{ sess.name }}</strong>
+      <span class="badge badge-status" id="session-status">{{ sess.status }}</span>
+    </div>
+  </div>
+  <div class="chips">
+    <div class="timer-chip">Time remaining&nbsp; <span id="timer-display">--:--</span></div>
+    <div class="severity-chip">Current severity&nbsp; <span id="severity-badge" class="sev sev-{{ boot.state.severity }}">{{ boot.state.severity }}</span></div>
+  </div>
+</div>
+
+<div class="grid grid-dash">
+  <div class="col-main">
+
+    <div class="panel">
+      <div class="panel-title">Current Battle State</div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Red Team breach progress</div>
+        <div class="scorebar red slim"><div id="red-bar" style="width: {{ boot.state.red_score }}%"></div></div>
+        <div class="scorebar-label"><span id="red-score">{{ boot.state.red_score }}</span> / 100</div>
+      </div>
+      <div class="scorebar-wrap">
+        <div class="scorebar-sub">Blue Team defence score</div>
+        <div class="scorebar blue slim"><div id="blue-bar" style="width: {{ boot.state.blue_score }}%"></div></div>
+        <div class="scorebar-label"><span id="blue-score">{{ boot.state.blue_score }}</span> / 100</div>
+      </div>
+      <div class="status-cards">
+        <div class="status-card" id="power-card" data-status="{{ boot.state.power_status }}">
+          <div class="status-icon">⚡</div>
+          <div class="status-name">Power Grid</div>
+          <div class="status-value" id="power-status">{{ boot.state.power_status.replace('_', ' ') }}</div>
+        </div>
+        <div class="status-card" id="water-card" data-status="{{ boot.state.water_status }}">
+          <div class="status-icon">💧</div>
+          <div class="status-name">Water Supply</div>
+          <div class="status-value" id="water-status">{{ boot.state.water_status.replace('_', ' ') }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Severity Control</div>
+      <div class="btn-row">
+        <button class="btn btn-rogue" id="sev-up">Escalate Severity</button>
+        <button class="btn btn-rogue btn-ghosted" id="sev-down">Reduce Severity</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Security Strength (Blue Defence Power)</div>
+      <div class="btn-row">
+        <button class="btn btn-rogue" id="sec-up">Strengthen Security</button>
+        <button class="btn btn-rogue btn-ghosted" id="sec-down">Weaken Security</button>
+        <span class="badge" id="sec-level">level {{ sess.security_strength or 2 }}/3</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Direct Attacks (Bypass Red Team)</div>
+      <div class="btn-grid">
+        <button class="btn btn-rogue" data-attack="power_attack">Fire Power Attack</button>
+        <button class="btn btn-rogue" data-attack="water_attack">Fire Water Attack</button>
+        <button class="btn btn-rogue btn-danger" data-attack="multi_attack">Multi-Target Attack</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Direct Defences (Support Blue Team)</div>
+      <div class="btn-grid">
+        <button class="btn btn-rogue btn-ghosted" data-rdefence="strengthen_firewall">Strengthen Firewall</button>
+        <button class="btn btn-rogue btn-ghosted" data-rdefence="patch_vulnerability">Patch Vulnerability</button>
+        <button class="btn btn-rogue btn-ghosted" data-rdefence="restore_backup">Restore Backup</button>
+        <button class="btn btn-rogue btn-ghosted" data-rdefence="emergency_response">Emergency Response</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Scenario Complications</div>
+      <div class="btn-grid">
+        <button class="btn btn-rogue btn-ghosted" data-complication="storm_warning">Storm Warning</button>
+        <button class="btn btn-rogue btn-ghosted" data-complication="power_fluctuation">Power Fluctuation</button>
+        <button class="btn btn-rogue btn-ghosted" data-complication="network_failure">Network Failure</button>
+        <button class="btn btn-rogue btn-ghosted" data-complication="traffic_incident">Traffic Incident</button>
+        <button class="btn btn-rogue btn-ghosted" data-complication="emergency_event">Emergency Event</button>
+      </div>
+      <label class="checkline"><input type="checkbox" id="complication-vfx" checked> Also trigger AR effects where applicable</label>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Support / Sabotage</div>
+      <div class="btn-grid">
+        <button class="btn btn-ghosted" data-nudge="red:support">+5 Red</button>
+        <button class="btn btn-ghosted" data-nudge="red:sabotage">−5 Red</button>
+        <button class="btn btn-ghosted" data-nudge="blue:support">+5 Blue</button>
+        <button class="btn btn-ghosted" data-nudge="blue:sabotage">−5 Blue</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">City-wide Announcement</div>
+      <form id="announce-form" class="stack-form">
+        <input id="announce-text" maxlength="200" placeholder="Announcement text…" required>
+        <div class="btn-row">
+          <select id="announce-severity">
+            <option>LOW</option><option>MEDIUM</option><option selected>HIGH</option><option>CRITICAL</option>
+          </select>
+          <button class="btn btn-rogue" type="submit">Broadcast</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Send a Hint to a Team</div>
+      <form id="hint-form" class="stack-form">
+        <input id="hint-message" maxlength="300" placeholder="Hint text…" required>
+        <div class="btn-row">
+          <select id="hint-team"><option value="red">→ Red Team</option><option value="blue">→ Blue Team</option></select>
+          <button class="btn btn-rogue" type="submit">Send hint</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Activity Timeline</div>
+      <div class="feed" id="event-feed"></div>
+    </div>
+  </div>
+
+  <div class="col-side">
+    {% include "_ari.html" %}
+    {% include "_chat.html" %}
+  </div>
+</div>
+
+<script>window.CMS = {{ boot | tojson }};</script>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+if (CMS.sessionId) {
+  initDashboard();
+
+  document.getElementById("sev-up").onclick = async () => {
+    const res = await apiPost("/api/rogue/severity", { direction: "up" });
+    if (!res.ok) toast(res.error, "error");
+  };
+  document.getElementById("sev-down").onclick = async () => {
+    const res = await apiPost("/api/rogue/severity", { direction: "down" });
+    if (!res.ok) toast(res.error, "error");
+  };
+
+  document.getElementById("sec-up").onclick = async () => {
+    const res = await apiPost("/api/rogue/security", { direction: "up" });
+    if (res.ok) document.getElementById("sec-level").textContent = `level ${res.security_strength}/3`;
+    else toast(res.error, "error");
+  };
+  document.getElementById("sec-down").onclick = async () => {
+    const res = await apiPost("/api/rogue/security", { direction: "down" });
+    if (res.ok) document.getElementById("sec-level").textContent = `level ${res.security_strength}/3`;
+    else toast(res.error, "error");
+  };
+
+  document.querySelectorAll("[data-rdefence]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const res = await apiPost("/api/defence", { action: btn.dataset.rdefence, session_id: CMS.sessionId });
+      if (!res.ok) toast(res.error, "error");
+      else if (res.warning) toast(res.warning, "warn");
+    });
+  });
+
+  document.querySelectorAll("[data-attack]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const res = await apiPost("/api/attack", { action: btn.dataset.attack, session_id: CMS.sessionId });
+      if (!res.ok) toast(res.error, "error");
+      else if (res.warning) toast(res.warning, "warn");
+    });
+  });
+
+  document.querySelectorAll("[data-complication]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const vfx = document.getElementById("complication-vfx").checked;
+      const res = await apiPost("/api/complication", { kind: btn.dataset.complication, vfx });
+      if (!res.ok) toast(res.error, "error");
+    });
+  });
+
+  document.querySelectorAll("[data-nudge]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const [team, direction] = btn.dataset.nudge.split(":");
+      const res = await apiPost("/api/rogue/nudge", { team, direction });
+      if (!res.ok) toast(res.error, "error");
+    });
+  });
+
+  document.getElementById("announce-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = document.getElementById("announce-text").value.trim();
+    const severity = document.getElementById("announce-severity").value;
+    const res = await apiPost("/api/announce", { text, severity, session_id: CMS.sessionId });
+    if (res.ok) { document.getElementById("announce-text").value = ""; toast("Announcement broadcast", "ok"); }
+    else toast(res.error || res.warning, "error");
+  });
+
+  document.getElementById("hint-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const message = document.getElementById("hint-message").value.trim();
+    const team = document.getElementById("hint-team").value;
+    const res = await apiPost("/api/hint", { team, message, session_id: CMS.sessionId });
+    if (res.ok) { document.getElementById("hint-message").value = ""; toast("Hint sent", "ok"); }
+    else toast(res.error, "error");
+  });
+} else {
+  waitForSession(true);
+}
+</script>
+{% endblock %}
