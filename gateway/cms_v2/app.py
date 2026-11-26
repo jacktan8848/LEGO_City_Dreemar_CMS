@@ -368,6 +368,58 @@ def api_placement_upload():
                    point_ids=row["point_ids"])
 
 
+@app.route("/api/placements/merge", methods=["POST"])
+@role_required("teacher", "dreemar_admin")
+def api_placement_merge():
+    """Merge several single placement files into one downloadable collection."""
+    user = current_user()
+    uploads = request.files.getlist("files")
+    uploads = [u for u in uploads if u and u.filename]
+    if not uploads:
+        return jsonify(ok=False, error="no files selected"), 400
+
+    for upload in uploads:
+        if not upload.filename.lower().endswith(".json"):
+            return jsonify(
+                ok=False,
+                error=f"only .json placement files are accepted ({upload.filename})",
+            ), 400
+
+    named_files = [(upload.filename, upload.read()) for upload in uploads]
+    try:
+        result = placements.merge_uploads(named_files, user)
+    except placements.PlacementValidationError as exc:
+        db.write_audit(user["id"], user["display_name"], "placement_merge_rejected",
+                       detail={"reason": str(exc),
+                               "files": [name for name, _ in named_files]})
+        return jsonify(ok=False, error=str(exc)), 400
+    except placements.PlacementMergeError as exc:
+        db.write_audit(user["id"], user["display_name"], "placement_merge_rejected",
+                       detail={"reason": str(exc),
+                               "files": [name for name, _ in named_files]})
+        return jsonify(ok=False, error=str(exc)), 400
+    except FileExistsError as exc:
+        existing = exc.args[0]
+        msg = (f"identical merged collection already exists (id #{existing['id']}, "
+               f"{existing['original_filename']})")
+        return jsonify(ok=False, error=msg), 409
+
+    row = result["row"]
+    db.write_audit(user["id"], user["display_name"], "placement_merged",
+                   entity_type="placement_file", entity_id=row["id"],
+                   detail={"filename": row["original_filename"],
+                           "source_files": [f["filename"] for f in result["files"]],
+                           "input_count": result["file_count"],
+                           "points": result["point_ids"],
+                           "revision": result["revision"],
+                           "conflicts": result["conflicts"]})
+    return jsonify(ok=True, id=row["id"], file_count=result["file_count"],
+                   point_count=result["point_count"], point_ids=result["point_ids"],
+                   revision=result["revision"], conflict_count=len(result["conflicts"]),
+                   conflicts=result["conflicts"],
+                   download_url=url_for("api_placement_download", file_id=row["id"]))
+
+
 @app.route("/api/placements/<int:file_id>/activate", methods=["POST"])
 @role_required("teacher", "dreemar_admin")
 def api_placement_activate(file_id):

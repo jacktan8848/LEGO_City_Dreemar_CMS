@@ -584,6 +584,23 @@ li.online .online-dot {
 .upload-drop strong { display: block; font-size: 1.02rem; margin-bottom: 0.35rem; }
 .upload-drop .muted { font-size: 0.85rem; }
 .upload-drop input[type="file"] { display: none; }
+.merge-filelist { list-style: none; margin: 0.8rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.merge-filelist li {
+  display: flex; align-items: center; gap: 0.6rem;
+  background: var(--bg-panel-2); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); padding: 0.45rem 0.7rem; font-size: 0.86rem;
+}
+.merge-filelist .mf-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.merge-filelist .mf-size { color: var(--text-dim); font-size: 0.78rem; white-space: nowrap; }
+.merge-filelist .mf-remove {
+  background: none; border: none; color: #b91c1c; cursor: pointer;
+  font-size: 1.05rem; line-height: 1; padding: 0 0.3rem;
+}
+.merge-result-card {
+  margin-top: 0.9rem; padding: 0.85rem 1rem; border-radius: var(--radius);
+  background: var(--green-soft); border: 1px solid var(--green-border); font-size: 0.88rem;
+}
+.merge-result-card .merge-conflict { color: var(--amber); margin-top: 0.4rem; font-size: 0.82rem; }
 .point-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .point-tag {
   font-size: 0.78rem; font-weight: 600; padding: 0.15rem 0.55rem;

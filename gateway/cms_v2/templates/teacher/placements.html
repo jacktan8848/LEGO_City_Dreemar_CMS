@@ -48,6 +48,29 @@
 </div>
 
 <div class="panel" style="margin-top:1.25rem;">
+  <div class="panel-title">Merge multiple placement files into one collection</div>
+  <p class="muted" style="margin:0.3rem 0 0.8rem;">
+    Select two or more single placement JSON files (for example one export per
+    point). The CMS merges them server-side: points are grouped by
+    <code>pointId</code>/<code>level</code> and sub-effects unioned by their
+    stable path, then one downloadable collection is stored. Pose numbers are
+    never rewritten.
+  </p>
+  <label id="merge-dropzone" class="upload-drop" for="merge-input">
+    <strong>Drag &amp; drop multiple .json files here</strong>
+    <span class="muted">or click to browse · 2–20 files · each max {{ max_mb }} MB · .json only</span>
+  </label>
+  <input id="merge-input" type="file" accept=".json,application/json" multiple style="display:none;">
+  <ul id="merge-filelist" class="merge-filelist"></ul>
+  <div class="btn-row">
+    <button id="merge-submit" class="btn btn-primary" type="button" disabled>Merge &amp; create collection</button>
+    <button id="merge-clear" class="btn btn-ghosted" type="button">Clear list</button>
+  </div>
+  <div id="merge-status" class="hintline"></div>
+  <div id="merge-result"></div>
+</div>
+
+<div class="panel" style="margin-top:1.25rem;">
   <div class="panel-title">Uploaded versions</div>
   {% if files %}
   <table class="table">
@@ -145,5 +168,140 @@ document.querySelectorAll("[data-delete]").forEach(btn =>
     const res = await apiPost(`/api/placements/${btn.dataset.delete}/delete`, {});
     if (res.ok) location.reload(); else toast(res.error, "error");
   }));
+
+/* ─── Multi-file merge ─────────────────────────────────────────── */
+const mergeInput = document.getElementById("merge-input");
+const mergeDropzone = document.getElementById("merge-dropzone");
+const mergeListEl = document.getElementById("merge-filelist");
+const mergeSubmit = document.getElementById("merge-submit");
+const mergeClear = document.getElementById("merge-clear");
+const mergeStatus = document.getElementById("merge-status");
+const mergeResult = document.getElementById("merge-result");
+const MAX_MERGE = 20;
+let mergeFiles = [];
+
+const mergeKey = f => f.name + "|" + f.size;
+
+function addMergeFiles(fileList) {
+  let added = 0;
+  for (const f of fileList) {
+    if (!f.name.toLowerCase().endsWith(".json")) {
+      toast(`Skipped non-json file: ${f.name}`, "error");
+      continue;
+    }
+    if (mergeFiles.some(x => mergeKey(x) === mergeKey(f))) continue;
+    if (mergeFiles.length >= MAX_MERGE) { toast("Maximum 20 files per merge", "error"); break; }
+    mergeFiles.push(f);
+    added++;
+  }
+  if (added) renderMergeList();
+}
+
+function renderMergeList() {
+  mergeListEl.innerHTML = "";
+  mergeFiles.forEach((f, idx) => {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "mf-name";
+    name.textContent = f.name;
+    const size = document.createElement("span");
+    size.className = "mf-size";
+    size.textContent = (f.size / 1024).toFixed(1) + " KB";
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "mf-remove";
+    rm.title = "Remove";
+    rm.textContent = "×";
+    rm.addEventListener("click", () => { mergeFiles.splice(idx, 1); renderMergeList(); });
+    li.append(name, size, rm);
+    mergeListEl.appendChild(li);
+  });
+  mergeSubmit.disabled = mergeFiles.length < 2;
+  mergeSubmit.textContent = mergeFiles.length >= 2
+    ? `Merge ${mergeFiles.length} files & create collection`
+    : "Merge & create collection";
+}
+
+mergeInput.addEventListener("change", () => {
+  addMergeFiles(mergeInput.files);
+  mergeInput.value = "";   // allow re-selecting the same file later
+});
+["dragenter", "dragover"].forEach(ev =>
+  mergeDropzone.addEventListener(ev, e => { e.preventDefault(); mergeDropzone.classList.add("dragover"); }));
+["dragleave", "drop"].forEach(ev =>
+  mergeDropzone.addEventListener(ev, e => { e.preventDefault(); mergeDropzone.classList.remove("dragover"); }));
+mergeDropzone.addEventListener("drop", e => addMergeFiles(e.dataTransfer.files));
+
+mergeClear.addEventListener("click", () => {
+  mergeFiles = [];
+  mergeResult.innerHTML = "";
+  mergeStatus.textContent = "";
+  renderMergeList();
+});
+
+function renderMergeResult(res) {
+  mergeResult.innerHTML = "";
+  const card = document.createElement("div");
+  card.className = "merge-result-card";
+
+  const head = document.createElement("div");
+  head.textContent = `Collection saved · ${res.point_count} point(s): ${res.point_ids} · revision r${res.revision}`;
+  card.appendChild(head);
+
+  const dl = document.createElement("a");
+  dl.className = "btn btn-sm btn-primary";
+  dl.href = res.download_url;
+  dl.textContent = "Download merged collection";
+  dl.style.marginTop = "0.5rem";
+  dl.style.display = "inline-block";
+  card.appendChild(dl);
+
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.className = "btn btn-sm btn-ghosted";
+  refresh.textContent = "Refresh versions list";
+  refresh.style.marginTop = "0.5rem";
+  refresh.style.marginLeft = "0.5rem";
+  refresh.addEventListener("click", () => location.reload());
+  card.appendChild(refresh);
+
+  if (res.conflict_count > 0) {
+    const c = document.createElement("div");
+    c.className = "merge-conflict";
+    c.textContent = `${res.conflict_count} conflicting pose(s) resolved ` +
+      "(duplicate sub-effect keeps the first occurrence; root pose keeps the higher revision).";
+    card.appendChild(c);
+  }
+  mergeResult.appendChild(card);
+}
+
+mergeSubmit.addEventListener("click", async () => {
+  if (mergeFiles.length < 2) return;
+  mergeSubmit.disabled = true;
+  mergeStatus.textContent = "Merging and validating…";
+  mergeResult.innerHTML = "";
+  const fd = new FormData();
+  mergeFiles.forEach(f => fd.append("files", f));
+  try {
+    const r = await fetch("{{ url_for('api_placement_merge') }}", { method: "POST", body: fd });
+    const res = await r.json();
+    mergeStatus.textContent = "";
+    if (!res.ok) {
+      toast(res.error || "Merge failed", "error");
+      mergeSubmit.disabled = false;
+      return;
+    }
+    toast(`Merged ${res.file_count} files into ${res.point_count} point(s)`, "ok");
+    mergeFiles = [];
+    renderMergeList();
+    renderMergeResult(res);
+  } catch (e) {
+    mergeStatus.textContent = "";
+    toast("Network error — is the CMS server running?", "error");
+    mergeSubmit.disabled = false;
+  }
+});
+
+renderMergeList();
 </script>
 {% endblock %}
