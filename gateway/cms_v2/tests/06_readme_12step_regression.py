@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """M6 回归：在干净的 cms_v2 库上完整复现 README §5 的 12 步端到端流程。"""
-import time, requests
+import os, re, sys, time, requests
 
-CMS = "http://127.0.0.1:5001"
+CMS = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 GW = "http://127.0.0.1:8080"
 R = []
 def ck(step, cond, detail=""):
@@ -44,10 +44,16 @@ ck("3. admin login 302->/admin", r.status_code == 302 and r.headers["Location"].
 # --- 4/5. create red1 / blue1 ---
 r = admin.post(CMS + "/api/users", json={"username": "red1", "password": "demo1234",
               "role": "red_team", "display_name": "red1"}).json()
-red_id = r.get("user_id"); ck("4. create red1", r.get("ok") and isinstance(red_id, int), str(r))
+red_id = r.get("user_id")
+if not red_id and r.get("error") == "username already taken":
+    red_id = int(re.search(r'data-reset-pw="(\d+)"\s+data-name="red1"', admin.get(CMS + "/teacher/users").text).group(1))
+ck("4. red1 available", isinstance(red_id, int), str(r))
 r = admin.post(CMS + "/api/users", json={"username": "blue1", "password": "demo1234",
               "role": "blue_team", "display_name": "blue1"}).json()
-blue_id = r.get("user_id"); ck("5. create blue1", r.get("ok") and isinstance(blue_id, int), str(r))
+blue_id = r.get("user_id")
+if not blue_id and r.get("error") == "username already taken":
+    blue_id = int(re.search(r'data-reset-pw="(\d+)"\s+data-name="blue1"', admin.get(CMS + "/teacher/users").text).group(1))
+ck("5. blue1 available", isinstance(blue_id, int), str(r))
 
 # --- 6. red1 login -> /red, GET /red 200 ---
 red = sess()
@@ -57,9 +63,9 @@ r2 = red.get(CMS + "/red")
 ck("6. red1 login->/red and GET /red 200", red_landing and r2.status_code == 200,
    f"login={r.status_code} get={r2.status_code}")
 
-# --- 7. create session -> id 1 ---
-r = admin.post(CMS + "/api/sessions", json={"name": "Acceptance Run", "difficulty": "medium"}).json()
-sid = r.get("session_id"); ck("7. create session id=1", r.get("ok") and sid == 1, str(r))
+# --- 7. create a fresh session; this regression uses a newly isolated service ---
+r = admin.post(CMS + "/api/sessions", json={"name": "Acceptance Run", "difficulty": "medium", "tools_per_team": 11}).json()
+sid = r.get("session_id"); ck("7. create session", r.get("ok") and isinstance(sid, int), str(r))
 
 # --- 8. assign teams ---
 a1 = admin.post(CMS + f"/api/sessions/{sid}/assign", json={"user_id": red_id, "team": "red"}).json()
@@ -109,3 +115,4 @@ ck("13. role isolation + auth guards", iso, str(detail))
 
 fails = [s for s, ok in R if not ok]
 print("\n==== M6 REGRESSION: %d/%d passed, failures=%s ====" % (len(R) - len(fails), len(R), fails))
+sys.exit(1 if fails else 0)

@@ -111,10 +111,46 @@ DIFFICULTY_PROFILES = {
 }
 
 
+# DIFFICULTY_PROFILES 保留为全新库的默认播种值；运行时不得绕过数据库使用。
+
 def get_difficulty_profile(difficulty):
+    """读取 CMS-011 独立持久化难度档；无数据库的纯状态机测试使用默认值。"""
     if difficulty not in DIFFICULTY_PROFILES:
         raise ValueError(f"unknown difficulty: {difficulty}")
-    return dict(DIFFICULTY_PROFILES[difficulty])
+    import database as db
+    return db.get_difficulty_profile(difficulty)
+
+
+def validate_difficulty_profile(data):
+    """校验所有独立可编辑字段，避免字符串/None 在 ticker 中触发异常。"""
+    fields = (
+        ("label", None, None),
+        ("default_severity", None, None),
+        ("tick_interval_seconds", 1, 600),
+        ("max_simultaneous_targets", 1, 3),
+        ("tools_per_team", 3, 11),
+        ("security_strength", 1, 3),
+        ("recovery_speed", 1, 3),
+        ("hint_budget", 1, 50),
+    )
+    missing = [key for key, _lo, _hi in fields if key not in data]
+    if missing:
+        raise ValueError("missing difficulty fields: " + ", ".join(missing))
+    label = str(data["label"]).strip()
+    if not label or len(label) > 40:
+        raise ValueError("label must contain 1-40 characters")
+    if data["default_severity"] not in ("LOW", "MEDIUM", "HIGH", "CRITICAL"):
+        raise ValueError("default_severity must be LOW, MEDIUM, HIGH or CRITICAL")
+    result = {"label": label, "default_severity": data["default_severity"]}
+    for key, lo, hi in fields[2:]:
+        try:
+            value = int(data[key])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be a number") from exc
+        if not lo <= value <= hi:
+            raise ValueError(f"{key} must be {lo}-{hi}")
+        result[key] = value
+    return result
 
 
 # ─── 会话扩展参数枚举（CMS-007/014）────────────────────────────────

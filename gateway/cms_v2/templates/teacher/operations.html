@@ -37,9 +37,9 @@
   <div class="panel">
     <div class="panel-title">Scheduled Instructions</div>
     <form id="instruction-form" class="stack-form">
-      <input id="instruction-text" maxlength="500" placeholder="Instruction text" required>
+      <label for="instruction-text">Instruction text</label><input id="instruction-text" maxlength="500" required>
       <div class="btn-row">
-        <select id="instruction-team"><option value="global">All participants</option><option value="red">Red Team</option><option value="blue">Blue Team</option></select>
+        <select id="instruction-team" aria-label="Instruction recipient team"><option value="global">All participants</option><option value="red">Red Team</option><option value="blue">Blue Team</option></select>
         <label>Delay (seconds) <input id="instruction-delay" type="number" min="0" value="60" required></label>
         <button class="btn btn-primary" type="submit">Schedule</button>
       </div>
@@ -54,8 +54,8 @@
   <div class="panel">
     <div class="panel-title">News / Bulletin Fields</div>
     <form id="bulletin-form" class="stack-form">
-      <input id="bulletin-key" maxlength="60" placeholder="Field key (e.g. power_l1)" required>
-      <input id="bulletin-headline" maxlength="200" placeholder="News headline" required>
+      <label for="bulletin-key">Field key (e.g. power_l1)</label><input id="bulletin-key" maxlength="60" required>
+      <label for="bulletin-headline">News headline</label><input id="bulletin-headline" maxlength="200" required>
       <label class="checkline"><input type="checkbox" id="bulletin-broadcast"> Broadcast immediately to all active sessions</label>
       <button class="btn btn-primary" type="submit">Save headline</button>
     </form>
@@ -66,11 +66,32 @@
   </div>
 
   <div class="panel">
+    <div class="panel-title">Difficulty Profiles <span class="badge">CMS-011 · TEACHER EDIT</span></div>
+    <p class="muted">Each level is stored and edited independently. Parameters apply to new sessions; existing sessions can be switched with Apply profile. Tick interval applies immediately to active sessions.</p>
+    {% for profile in difficulty_profiles %}
+    <form class="difficulty-profile stack-form" data-difficulty="{{ profile.level }}">
+      <fieldset><legend>{{ profile.label }} · {{ profile.level }}</legend>
+        <label>Display name <input name="label" value="{{ profile.label }}" maxlength="40" required></label>
+        <label>Attack severity <select name="default_severity">{% for severity in ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL') %}<option value="{{ severity }}" {{ 'selected' if profile.default_severity == severity }}>{{ severity }}</option>{% endfor %}</select></label>
+        <label>Passive tick interval (s) <input name="tick_interval_seconds" type="number" min="1" max="600" value="{{ profile.tick_interval_seconds }}" required></label>
+        <label>Concurrent targets <input name="max_simultaneous_targets" type="number" min="1" max="3" value="{{ profile.max_simultaneous_targets }}" required></label>
+        <label>Tools per team <input name="tools_per_team" type="number" min="3" max="11" value="{{ profile.tools_per_team }}" required></label>
+        <label>Security strength <input name="security_strength" type="number" min="1" max="3" value="{{ profile.security_strength }}" required></label>
+        <label>Recovery speed <input name="recovery_speed" type="number" min="1" max="3" value="{{ profile.recovery_speed }}" required></label>
+        <label>Hint budget <input name="hint_budget" type="number" min="1" max="50" value="{{ profile.hint_budget }}" required></label>
+      </fieldset>
+      <button class="btn btn-primary" type="submit">Save {{ profile.level }} profile</button>
+    </form>
+    {% endfor %}
+  </div>
+
+  <div class="panel">
     <div class="panel-title">Scoring Rules <span class="badge">{{ 'ADMIN EDIT' if can_edit_rules else 'TEACHER READ ONLY' }}</span></div>
-    <p class="muted">Changes apply to discrete action scores; the passive Red score tick remains governed by the existing game rules.</p>
-    <table class="table"><thead><tr><th>Event</th><th>Team</th><th>Delta</th><th>Cooldown (s)</th><th>Enabled</th>{% if can_edit_rules %}<th></th>{% endif %}</tr></thead><tbody>
-      {% for rule in rules %}<tr><td>{{ rule.event_kind }}</td><td>{{ rule.team or 'Any' }}</td><td>{{ rule.delta }}</td><td>{{ rule.cooldown_sec }}</td><td>{{ 'Yes' if rule.enabled else 'No' }}</td>
-      {% if can_edit_rules %}<td><button class="btn btn-sm btn-ghosted" data-edit-rule="{{ rule.id }}" data-rule-name="{{ rule.event_kind }}" data-rule-delta="{{ rule.delta }}" data-rule-cooldown="{{ rule.cooldown_sec }}" data-rule-enabled="{{ rule.enabled }}">Edit</button></td>{% endif %}</tr>{% endfor %}
+    <p class="muted">Every listed attack and defence action has its own editable delta. Hint and passive tick deltas are also editable. Cooldown controls attack repetition; strength/recovery multipliers apply to defence. Actual deltas are saved for complete replay.</p>
+    <label>Filter scoring rules <input id="score-rule-filter" type="search" placeholder="e.g. attack:power, hint, tick" autocomplete="off"></label>
+    <table class="table"><thead><tr><th>Event</th><th>Team</th><th>Delta</th><th>Cooldown (s)</th><th>Enabled</th>{% if can_edit_rules %}<th></th>{% endif %}</tr></thead><tbody id="score-rule-rows">
+      {% for rule in rules %}<tr><td><code>{{ rule.event_kind }}</code></td><td>{{ rule.team or 'Any' }}</td><td>{{ rule.delta }}</td><td>{{ rule.cooldown_sec }}</td><td>{{ 'Yes' if rule.enabled else 'No' }}</td>
+      {% if can_edit_rules %}<td><button class="btn btn-sm btn-ghosted" data-edit-rule="{{ rule.id }}" data-rule-name="{{ rule.event_kind }}" data-rule-delta="{{ rule.delta }}" data-rule-cooldown="{{ rule.cooldown_sec }}" data-rule-enabled="{{ rule.enabled }}">Edit</button><button class="btn btn-sm" data-toggle-rule="{{ rule.id }}" data-enabled="{{ rule.enabled }}">{{ 'Disable' if rule.enabled else 'Enable' }}</button></td>{% endif %}</tr>{% endfor %}
     </tbody></table>
   </div>
 </div>
@@ -78,6 +99,22 @@
 {% block scripts %}
 <script>
 const teachingSessionId = {{ sess.id if sess else 'null' }};
+
+document.querySelectorAll(".difficulty-profile").forEach(form => form.onsubmit = async e => {
+  e.preventDefault();
+  const payload = Object.fromEntries(new FormData(form).entries());
+  ["tick_interval_seconds", "max_simultaneous_targets", "tools_per_team",
+   "security_strength", "recovery_speed", "hint_budget"].forEach(key => payload[key] = Number(payload[key]));
+  const res = await apiPost(`/api/difficulty_profiles/${form.dataset.difficulty}`, payload);
+  if (res.ok) toast(`${form.dataset.difficulty} profile saved`, "ok"); else toast(res.error, "error");
+});
+
+document.getElementById("score-rule-filter").oninput = e => {
+  const query = e.target.value.trim().toLowerCase();
+  document.querySelectorAll("#score-rule-rows tr").forEach(row => {
+    row.hidden = !row.textContent.toLowerCase().includes(query);
+  });
+};
 
 async function loadOversight() {
   if (!teachingSessionId) return;
@@ -156,12 +193,16 @@ document.querySelectorAll("[data-delete-bulletin]").forEach(btn => btn.onclick =
 });
 document.querySelectorAll("[data-edit-rule]").forEach(btn => btn.onclick = async () => {
   const delta = prompt(`Score delta for ${btn.dataset.ruleName}:`, btn.dataset.ruleDelta);
-  if (delta === null) return;
+  if (delta === null || !/^-?\d+$/.test(delta)) { if (delta !== null) toast("Enter a whole-number score delta", "error"); return; }
   const cooldown = prompt("Cooldown in seconds:", btn.dataset.ruleCooldown);
-  if (cooldown === null) return;
+  if (cooldown === null || !/^\d+$/.test(cooldown)) { if (cooldown !== null) toast("Enter a non-negative whole-number cooldown", "error"); return; }
   const res = await apiPost(`/api/score_rules/${btn.dataset.editRule}`, {
     delta: parseInt(delta), cooldown_sec: parseInt(cooldown), enabled: btn.dataset.ruleEnabled === "1",
   });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+});
+document.querySelectorAll("[data-toggle-rule]").forEach(btn => btn.onclick = async () => {
+  const res = await apiPost(`/api/score_rules/${btn.dataset.toggleRule}`, { enabled: btn.dataset.enabled !== "1" });
   if (res.ok) location.reload(); else toast(res.error, "error");
 });
 loadOversight(); loadBattle();

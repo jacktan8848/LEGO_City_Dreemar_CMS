@@ -119,7 +119,7 @@
       <form id="announce-form" class="stack-form">
         <input id="announce-text" maxlength="200" placeholder="Announcement text…" required>
         <div class="btn-row">
-          <select id="announce-severity">
+          <select id="announce-severity" aria-label="Announcement severity">
             <option>LOW</option><option>MEDIUM</option><option selected>HIGH</option><option>CRITICAL</option>
           </select>
           <button class="btn btn-rogue" type="submit">Broadcast</button>
@@ -132,7 +132,7 @@
       <form id="hint-form" class="stack-form">
         <input id="hint-message" maxlength="300" placeholder="Hint text…" required>
         <div class="btn-row">
-          <select id="hint-team"><option value="red">→ Red Team</option><option value="blue">→ Blue Team</option></select>
+          <select id="hint-team" aria-label="Hint recipient team"><option value="red">→ Red Team</option><option value="blue">→ Blue Team</option></select>
           <button class="btn btn-rogue" type="submit">Send hint</button>
         </div>
       </form>
@@ -143,7 +143,7 @@
       <form id="rogue-instruction-form" class="stack-form">
         <input id="rogue-instruction-text" maxlength="500" placeholder="Instruction text" required>
         <div class="btn-row">
-          <select id="rogue-instruction-team"><option value="global">All participants</option><option value="red">Red Team</option><option value="blue">Blue Team</option></select>
+          <select id="rogue-instruction-team" aria-label="Instruction recipient team"><option value="global">All participants</option><option value="red">Red Team</option><option value="blue">Blue Team</option></select>
           <label>Delay (seconds) <input id="rogue-instruction-delay" type="number" min="0" value="60" required></label>
           <button class="btn btn-rogue" type="submit">Schedule</button>
         </div>

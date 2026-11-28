@@ -13,7 +13,7 @@
   --border: #e2e8f0;
   --border-strong: #cbd5e1;
   --text: #1e293b;
-  --text-dim: #64748b;
+  --text-dim: #526077;
 
   /* 学院主色：沉静青蓝 */
   --primary: #0e7490;
@@ -30,10 +30,10 @@
   --purple: #7c3aed;
   --purple-soft: #f5f3ff;
   --purple-border: #ddd6fe;
-  --green: #16a34a;
+  --green: #15803d;
   --green-soft: #f0fdf4;
   --green-border: #bbf7d0;
-  --amber: #d97706;
+  --amber: #a16207;
   --amber-soft: #fffbeb;
   --amber-border: #fde68a;
 
@@ -55,8 +55,11 @@ html, body {
   line-height: 1.55;
 }
 
-a { color: var(--primary); text-decoration: none; }
+a { color: var(--primary-dark); text-decoration: none; }
 a:hover { text-decoration: underline; }
+.skip-link { position: fixed; top: -5rem; left: 1rem; z-index: 1000; padding: 0.75rem 1rem; background: var(--text); color: #fff; }
+.skip-link:focus { top: 0.75rem; }
+:where(a, button, input, select, textarea, [tabindex]):focus-visible { outline: 3px solid #9f1239; outline-offset: 3px; }
 h1 { font-size: 1.4rem; font-weight: 700; letter-spacing: 0; color: var(--text); }
 h2, h3 { color: var(--text); font-weight: 600; }
 em { font-style: normal; color: var(--text-dim); font-size: 0.85em; }
@@ -189,11 +192,11 @@ em { font-style: normal; color: var(--text-dim); font-size: 0.85em; }
 /* 攻击 / 防守 / Rogue：浅底深字的教学化配色 */
 .btn-attack {
   background: var(--red-soft); border-color: var(--red-border);
-  color: var(--red); font-weight: 600;
+  color: #b91c1c; font-weight: 600;
 }
 .btn-attack:hover:not(:disabled) { background: #fee2e2; }
 .btn-attack.btn-ghosted {
-  background: var(--bg-panel); border-color: var(--red-border); color: var(--red);
+  background: var(--bg-panel); border-color: var(--red-border); color: #b91c1c;
 }
 .btn-defence {
   background: var(--blue-soft); border-color: var(--blue-border);

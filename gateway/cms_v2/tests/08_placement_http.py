@@ -2,6 +2,7 @@
 """HTTP end-to-end checks for the placement upload feature (needs server on 5001)."""
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-BASE = "http://127.0.0.1:5001"
+BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 fails = 0
 
 

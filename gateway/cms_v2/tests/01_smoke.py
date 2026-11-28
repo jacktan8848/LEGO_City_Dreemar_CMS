@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
+import os
 import requests
 
-BASE = "http://127.0.0.1:5001"
+BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 s = requests.Session()
 
 # 1. 根路径应 302 到登录页

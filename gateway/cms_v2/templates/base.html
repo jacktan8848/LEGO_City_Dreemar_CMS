@@ -7,9 +7,10 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body class="role-{{ session.get('role', 'anon') }}">
+<a class="skip-link" href="#main-content">Skip to main content</a>
 
 {% if session.get('user_id') %}
-<nav class="topnav">
+<nav class="topnav" aria-label="Main navigation">
   <div class="brand">Lego City Training <span>Cyber War Games · Teaching Console</span></div>
   <div class="navlinks">
     {% if session.role in ('teacher', 'dreemar_admin') %}
@@ -34,10 +35,10 @@
 </nav>
 {% endif %}
 
-<div id="announce-banner" class="announce-banner hidden"></div>
-<div id="toast" class="toast hidden"></div>
+<div id="announce-banner" class="announce-banner hidden" role="alert" aria-live="assertive"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-<main class="container">
+<main id="main-content" class="container" tabindex="-1">
   {% block content %}{% endblock %}
 </main>
 

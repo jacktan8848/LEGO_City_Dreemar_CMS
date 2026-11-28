@@ -24,6 +24,7 @@ from pathlib import Path
 from flask_bcrypt import generate_password_hash
 
 import migrations
+import secret_store
 
 DB_PATH = Path(__file__).resolve().parent / "cms.db"
 # 单个 CMS 进程内串行化审计 append：读取链尾与插入必须作为一个原子步骤。
@@ -200,6 +201,7 @@ def init_db():
         _ensure_column(conn, "sessions", "ari_level", "INTEGER DEFAULT 1")
         # 版本化迁移（CMS-061）：新增表/列与默认数据统一在此管理
         migrations.run_all(conn)
+        _upgrade_plaintext_secrets(conn)
         conn.commit()
     finally:
         conn.close()
@@ -753,11 +755,12 @@ def chat_counts_by_channel(session_id):
 
 
 # ─── Scenario state ──────────────────────────────────────────────────
-def ensure_state(session_id):
-    execute(
-        "INSERT OR IGNORE INTO scenario_state (session_id) VALUES (?)",
-        (session_id,),
-    )
+def ensure_state(session_id, conn=None):
+    sql = "INSERT OR IGNORE INTO scenario_state (session_id) VALUES (?)"
+    if conn is not None:
+        conn.execute(sql, (session_id,))
+    else:
+        execute(sql, (session_id,))
 
 
 def get_state(session_id):
@@ -799,6 +802,80 @@ def adjust_scores(session_id, red_delta=0, blue_delta=0):
     )
     state = get_state(session_id)
     return state["red_score"], state["blue_score"]
+
+
+def log_scored_event(session_id, user_id, event_type, action, detail=None,
+                     event_kind=None, red_delta=0, blue_delta=0, reason=None,
+                     actor_name=None):
+    """状态、计分、事件和账本在一个 SQLite 事务中提交。
+
+    每个事件保留当时的实际 delta 和规则说明；复算不会用新规则篡改历史。
+    跨进程由 BEGIN IMMEDIATE 串行化，避免同时读取分数后的丢失更新。
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_state(session_id, conn=conn)
+        state = conn.execute(
+            "SELECT red_score, blue_score FROM scenario_state WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+        red = max(0, min(100, state["red_score"] + int(red_delta)))
+        blue = max(0, min(100, state["blue_score"] + int(blue_delta)))
+        conn.execute(
+            "UPDATE scenario_state SET red_score=?, blue_score=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE session_id=?",
+            (red, blue, session_id),
+        )
+        cur = conn.execute(
+            "INSERT INTO events (session_id, user_id, event_type, action, detail) "
+            "VALUES (?,?,?,?,?)",
+            (session_id, user_id, event_type, action,
+             json.dumps(detail, ensure_ascii=False)
+             if isinstance(detail, (dict, list)) else detail),
+        )
+        conn.execute(
+            """INSERT INTO score_ledger
+               (event_id, session_id, event_kind, red_delta, blue_delta, reason)
+               VALUES (?,?,?,?,?,?)""",
+            (cur.lastrowid, session_id, event_kind or event_type,
+             int(red_delta), int(blue_delta), reason),
+        )
+        conn.commit()
+        return {"event_id": cur.lastrowid, "red": red, "blue": blue}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def record_teacher_score_override(session_id, user_id, red, blue):
+    """把绝对分数保存成两个相对增量，确保重放不会被重复覆盖。"""
+    state = get_state(session_id)
+    return log_scored_event(
+        session_id, user_id, "score", "teacher_adjust",
+        {"red": red, "blue": blue, "red_delta": red - state["red_score"],
+         "blue_delta": blue - state["blue_score"]},
+        event_kind="teacher_adjust", red_delta=red - state["red_score"],
+        blue_delta=blue - state["blue_score"],
+        reason="Teacher authorised absolute score adjustment",
+    )
+
+
+def list_score_ledger(session_id):
+    return query(
+        """SELECT l.*, e.event_type, e.action, e.epoch, e.ts, e.user_id
+           FROM score_ledger l JOIN events e ON e.id=l.event_id
+           WHERE l.session_id=? ORDER BY l.id""",
+        (session_id,),
+    )
+
+
+def start_score_epoch(session_id):
+    """显式 reset 保留旧历史，但开启新计分纪元；新报告只重放当前纪元。"""
+    execute("UPDATE sessions SET score_epoch=COALESCE(score_epoch, 0)+1 WHERE id=?",
+            (session_id,))
 
 
 def reset_scenario_state(session_id):
@@ -959,11 +1036,30 @@ def export_audit(limit=10000):
 
 
 # ─── 统一服务配置 app_config（CMS-063/005/024/001） ──────────────────
+def _upgrade_plaintext_secrets(conn):
+    """旧库启动迁移：所有密项转为认证密文，不让历史明文留在运行库中。"""
+    rows = conn.execute("SELECT key, value FROM app_config WHERE is_secret=1").fetchall()
+    for row in rows:
+        if not secret_store.is_encrypted(row["value"]):
+            conn.execute(
+                "UPDATE app_config SET value=?, storage_format='aes-gcm' WHERE key=?",
+                (secret_store.encrypt(row["value"]), row["key"]),
+            )
+    conn.execute(
+        "UPDATE app_config SET storage_format='aes-gcm' WHERE is_secret=1 AND value IS NOT NULL"
+    )
+
+
 def get_config(key, default=None):
     row = query("SELECT * FROM app_config WHERE key = ?", (key,), one=True)
     if row is None:
         return default
-    return _cast_config(row["value"], row["value_type"])
+    try:
+        value = secret_store.decrypt(row["value"]) if row["is_secret"] else row["value"]
+    except ValueError:
+        # 密项错钥/损坏应显式失败，不能把密文误当 API 凭证发出。
+        raise RuntimeError(f"config '{key}' cannot be decrypted; restore the correct local key")
+    return _cast_config(value, row["value_type"])
 
 
 def _cast_config(value, vtype):
@@ -997,32 +1093,126 @@ def set_config(key, value, updated_by=None, value_type=None, is_secret=None):
         value_type = value_type or (existing["value_type"] if existing else "str")
     if is_secret is None:
         is_secret = existing["is_secret"] if existing else 0
+    if is_secret:
+        value = secret_store.encrypt(value)
+        storage_format = "aes-gcm"
+    else:
+        storage_format = "plaintext"
     if existing:
         execute(
-            "UPDATE app_config SET value=?, value_type=?, is_secret=?, updated_by=?, "
-            "updated_at=CURRENT_TIMESTAMP WHERE key=?",
-            (value, value_type, is_secret, updated_by, key),
+            "UPDATE app_config SET value=?, value_type=?, is_secret=?, storage_format=?, "
+            "updated_by=?, updated_at=CURRENT_TIMESTAMP WHERE key=?",
+            (value, value_type, is_secret, storage_format, updated_by, key),
         )
     else:
         execute(
-            "INSERT INTO app_config (key, value, value_type, is_secret, updated_by) "
-            "VALUES (?,?,?,?,?)",
-            (key, value, value_type, is_secret, updated_by),
+            "INSERT INTO app_config (key, value, value_type, is_secret, storage_format, updated_by) "
+            "VALUES (?,?,?,?,?,?)",
+            (key, value, value_type, is_secret, storage_format, updated_by),
         )
 
 
 def list_config(include_secrets=False):
-    sql = "SELECT * FROM app_config ORDER BY key"
-    rows = query(sql)
+    """密项对网页/API 永远只返回掩码；内部解密使用 get_config。"""
+    rows = query("SELECT * FROM app_config ORDER BY key")
     out = []
     for r in rows:
         d = dict(r)
-        if d["is_secret"] and not include_secrets:
-            d["value"] = "********"  # 密项不回显明文
+        if d["is_secret"]:
+            d["value"] = "********"
         else:
             d["value"] = _cast_config(d["value"], d["value_type"])
         out.append(d)
     return out
+
+
+def get_config_key_fingerprint():
+    row = query("SELECT value FROM app_metadata WHERE key='config_key_fingerprint'", one=True)
+    return row["value"] if row else None
+
+
+def record_system_error(component, error_type, message, session_id=None, recoverable=True):
+    """记录可公开给管理员的异常摘要，绝不保存响应体、密钥或完整堆栈。"""
+    safe_type = str(error_type)[:80]
+    safe_message = str(message)[:300].replace("\n", " ")
+    return execute(
+        """INSERT INTO system_errors
+           (component, error_type, message, recoverable, session_id)
+           VALUES (?,?,?,?,?)""",
+        (component, safe_type, safe_message, 1 if recoverable else 0, session_id),
+    )
+
+
+def resolve_system_errors(component):
+    execute(
+        "UPDATE system_errors SET resolved_at=CURRENT_TIMESTAMP "
+        "WHERE component=? AND resolved_at IS NULL",
+        (component,),
+    )
+
+
+def recent_system_errors(limit=20):
+    return query(
+        """SELECT id, component, error_type, message, recoverable, session_id,
+                  occurred_at, resolved_at
+           FROM system_errors ORDER BY id DESC LIMIT ?""",
+        (int(limit),),
+    )
+
+
+def record_gateway_success(component="gateway"):
+    """CMS-064 只由真实 HTTP 成功响应推进，不用普通 CMS events 冒充。"""
+    execute(
+        """INSERT INTO app_metadata (key, value, updated_at)
+           VALUES (?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+             updated_at=CURRENT_TIMESTAMP""",
+        (f"last_success_{component}_message_at", datetime_utc_now()),
+    )
+    resolve_system_errors(component)
+
+
+def last_gateway_success():
+    row = query(
+        "SELECT value, updated_at FROM app_metadata WHERE key='last_success_gateway_message_at'",
+        one=True,
+    )
+    return dict(row) if row else None
+
+
+def datetime_utc_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ─── CMS-011：三档独立可编辑、持久化难度配置 ─────────────────────────
+def list_difficulty_profiles():
+    return query("SELECT * FROM difficulty_profiles ORDER BY CASE level "
+                 "WHEN 'easy' THEN 1 WHEN 'medium' THEN 2 WHEN 'hard' THEN 3 END")
+
+
+def get_difficulty_profile(level):
+    row = query("SELECT * FROM difficulty_profiles WHERE level=?", (level,), one=True)
+    if not row:
+        raise ValueError(f"unknown difficulty: {level}")
+    return dict(row)
+
+
+def update_difficulty_profile(level, fields, updated_by):
+    if level not in ("easy", "medium", "hard"):
+        raise ValueError("invalid difficulty")
+    allowed = {"label", "default_severity", "tick_interval_seconds",
+               "max_simultaneous_targets", "tools_per_team", "security_strength",
+               "recovery_speed", "hint_budget"}
+    if set(fields) != allowed:
+        raise ValueError("all difficulty fields must be supplied")
+    assignments = ", ".join(f"{key}=?" for key in sorted(fields))
+    execute(
+        f"UPDATE difficulty_profiles SET {assignments}, updated_by=?, "
+        "updated_at=CURRENT_TIMESTAMP WHERE level=?",
+        (*[fields[key] for key in sorted(fields)], updated_by, level),
+    )
+    return get_difficulty_profile(level)
 
 
 # ─── 可编辑计分规则 score_rules（CMS-046） ───────────────────────────
@@ -1031,6 +1221,19 @@ def list_score_rules(enabled_only=False):
     if enabled_only:
         sql += " WHERE enabled = 1"
     return query(sql + " ORDER BY id")
+
+
+def find_score_rule(event_kind, team=None):
+    """动作级规则包括禁用行，用于显式禁用该动作计分而非回退默认分值。"""
+    if team:
+        return query(
+            "SELECT * FROM score_rules WHERE event_kind=? AND team=? ORDER BY id LIMIT 1",
+            (event_kind, team), one=True,
+        )
+    return query(
+        "SELECT * FROM score_rules WHERE event_kind=? ORDER BY id LIMIT 1",
+        (event_kind,), one=True,
+    )
 
 
 def get_score_rule(event_kind, team=None):
@@ -1052,7 +1255,10 @@ def update_score_rule(rule_id, delta=None, enabled=None, cooldown_sec=None):
     if enabled is not None:
         fields.append("enabled=?"); args.append(1 if enabled else 0)
     if cooldown_sec is not None:
-        fields.append("cooldown_sec=?"); args.append(int(cooldown_sec))
+        cooldown_sec = int(cooldown_sec)
+        if not 0 <= cooldown_sec <= 86400:
+            raise ValueError("cooldown must be 0-86400 seconds")
+        fields.append("cooldown_sec=?"); args.append(cooldown_sec)
     if not fields:
         return
     args.append(rule_id)

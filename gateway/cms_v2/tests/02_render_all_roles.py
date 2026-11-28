@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
+import os
+import sys
 import requests
 
-BASE = "http://127.0.0.1:5001"
+BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 
 def login(u, p):
     s = requests.Session()
@@ -37,3 +39,4 @@ for user, pw, paths in checks:
             fails += 1
         print(f"  [{flag}] {r.status_code} {path}  ({len(r.text)} bytes)")
 print("\nRENDER FAILURES:", fails)
+sys.exit(1 if fails else 0)

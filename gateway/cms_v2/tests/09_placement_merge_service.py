@@ -2,6 +2,7 @@
 """Offline service-layer checks for multi-file placement merge (no HTTP)."""
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -9,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import database as db
 import placement_service as ps
 
+db.DB_PATH = Path(tempfile.mkdtemp(prefix="cms_placement09_")) / "cms.db"
 db.init_db()
 fails = 0
 created_ids = []

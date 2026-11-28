@@ -445,6 +445,7 @@ def teacher_operations():
         "teacher/operations.html",
         sess=sess, sessions=db.list_sessions(),
         rules=db.list_score_rules(),
+        difficulty_profiles=db.list_difficulty_profiles(),
         fields=db.list_bulletin_fields(),
         instructions=db.list_scheduled_instructions(sess["id"]) if sess else [],
         can_edit_rules=session["role"] == "dreemar_admin",
@@ -760,6 +761,36 @@ def report(session_id):
     )
 
 
+# ─── CMS-011 独立难度档：三档均可查看、编辑并写审计 ────────────────
+@app.route("/api/difficulty_profiles", methods=["GET"])
+@role_required("teacher", "dreemar_admin")
+def api_difficulty_profiles():
+    return jsonify(ok=True, profiles=[dict(row) for row in db.list_difficulty_profiles()])
+
+
+@app.route("/api/difficulty_profiles/<level>", methods=["POST"])
+@role_required("teacher", "dreemar_admin")
+def api_update_difficulty_profile(level):
+    data = request.get_json(silent=True) or {}
+    try:
+        before = db.get_difficulty_profile(level)
+        fields = sm.validate_difficulty_profile(data)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    profile = db.update_difficulty_profile(level, fields, session["user_id"])
+    # 已使用该档的会话切换 tick 基准；其余数值在 apply_profile 时显式应用。
+    for sess in db.active_sessions():
+        if sess["difficulty"] == level:
+            rt(sess["id"])["last_score_tick"] = time.time()
+    db.write_audit(
+        session["user_id"], session["username"], "difficulty_profile_update",
+        "difficulty_profile", None,
+        {"level": level, "before": {k: before[k] for k in fields},
+         "after": fields}, ip=request.remote_addr,
+    )
+    return jsonify(ok=True, profile=profile)
+
+
 # ─── CMS-046 计分规则管理 + 确定性复算 ──────────────────────────────
 @app.route("/api/score_rules", methods=["GET"])
 @role_required("dreemar_admin", "teacher")
@@ -774,9 +805,14 @@ def api_update_score_rule(rule_id):
     before = [r for r in db.list_score_rules() if r["id"] == rule_id]
     if not before:
         return jsonify(ok=False, error="rule not found"), 404
-    db.update_score_rule(rule_id, delta=data.get("delta"),
-                         enabled=data.get("enabled"),
-                         cooldown_sec=data.get("cooldown_sec"))
+    try:
+        db.update_score_rule(rule_id, delta=data.get("delta"),
+                             enabled=data.get("enabled"),
+                             cooldown_sec=data.get("cooldown_sec"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="delta and cooldown must be numbers"), 400
+    if "enabled" in data and not isinstance(data["enabled"], (bool, int)):
+        return jsonify(ok=False, error="enabled must be boolean"), 400
     db.write_audit(session["user_id"], session["username"], "score_rule_update",
                    "score_rule", rule_id,
                    {"before": before[0]["delta"], "after": data.get("delta")},
@@ -1410,7 +1446,8 @@ def api_session_reset(session_id):
     if not sess:
         return jsonify(ok=False, error="session not found"), 404
     user = current_user()
-    # 复位场景状态（10 点位/水电/分数/严重度归零），保留会话定义与参与者
+    # 复位开启新计分纪元，旧报告/事件完整保留，当前状态从零开始。
+    db.start_score_epoch(session_id)
     db.reset_scenario_state(session_id)
     db.set_session_status(session_id, "waiting")
     db.execute("UPDATE sessions SET time_remaining_seconds = NULL, "
@@ -1834,6 +1871,10 @@ def api_session_params(session_id):
         return jsonify(ok=False, error="nothing to update")
 
     db.update_session_params(session_id, **updates)
+    if "difficulty" in updates:
+        rt(session_id)["last_score_tick"] = 0.0
+        profile = sm.get_difficulty_profile(updates["difficulty"])
+        db.update_state(session_id, severity=profile["default_severity"])
     user = current_user()
     db.log_event(session_id, user["id"], "severity_change", "params_changed",
                  json.dumps(updates))
@@ -1854,6 +1895,7 @@ def api_session_difficulty(session_id):
     if difficulty not in ("easy", "medium", "hard"):
         return jsonify(ok=False, error="invalid difficulty")
     db.set_difficulty(session_id, difficulty)
+    rt(session_id)["last_score_tick"] = 0.0
     user = current_user()
     applied = None
     # CMS-011 apply_profile=true 时按难度 profile 重设可调参数
@@ -1863,10 +1905,12 @@ def api_session_difficulty(session_id):
             "max_simultaneous_targets", "tools_per_team",
             "security_strength", "recovery_speed", "hint_budget")}
         db.update_session_params(session_id, **applied)
+        db.update_state(session_id, severity=profile["default_severity"])
         emit_params(session_id)
-    db.log_event(session_id, user["id"], "severity_change", f"difficulty_{difficulty}",
+        db.log_event(session_id, user["id"], "severity_change", f"difficulty_{difficulty}",
                  json.dumps({"apply_profile": bool(data.get("apply_profile")),
-                             "applied": applied}))
+                             "applied": applied,
+                             "default_severity": profile["default_severity"]}))
     db.write_audit(user["id"], user["username"], "difficulty_change", "session", session_id,
                    {"difficulty": difficulty, "applied": applied}, ip=request.remote_addr)
     emit_feed(session_id, f"Difficulty set to {difficulty.upper()}", "system", user)
@@ -1917,11 +1961,9 @@ def api_set_scores(session_id):
         blue = max(0, min(100, int(data.get("blue", 0))))
     except (TypeError, ValueError):
         return jsonify(ok=False, error="scores must be numbers")
-    db.update_state(session_id, red_score=red, blue_score=blue)
     rt(session_id)["red_won"] = red >= 100
     user = current_user()
-    db.log_event(session_id, user["id"], "severity_change", "score_override",
-                 json.dumps({"red": red, "blue": blue}))
+    db.record_teacher_score_override(session_id, user["id"], red, blue)
     # CMS-062 分数变更须入不可篡改审计链
     db.write_audit(user["id"], user["username"], "score_adjust", "session",
                    session_id, {"red": red, "blue": blue}, ip=request.remote_addr,
@@ -2074,6 +2116,8 @@ def perform_attack(session_id, user, action, via_rogue=False):
         return {"ok": False, "error": "unknown attack action"}
 
     spec = RED_ATTACKS[action]
+    red_delta, blue_delta, score_rule = scoring_service.attack_deltas(action, spec)
+    attack_cooldown = scoring_service.action_cooldown(score_rule, ATTACK_COOLDOWN)
     r = rt(session_id)
     now = time.time()
     state = db.get_state(session_id)
@@ -2082,11 +2126,17 @@ def perform_attack(session_id, user, action, via_rogue=False):
         if action not in {t["action"] for t in allowed_tools(RED_TOOL_BUTTONS, sess)}:
             return {"ok": False, "error": "this tool is not available in this session"}
         last = r["cooldowns"].get(action, 0)
-        if now - last < ATTACK_COOLDOWN:
-            wait = int(ATTACK_COOLDOWN - (now - last)) + 1
+        if now - last < attack_cooldown:
+            wait = int(attack_cooldown - (now - last)) + 1
             return {"ok": False, "error": f"cooldown — wait {wait}s"}
         if action in ("power_attack", "water_attack", "multi_attack") and now < r["patch_until"]:
-            db.log_event(session_id, user["id"], "blocked", action, "blocked_by_patch")
+            blocked_rule = db.get_score_rule("attack_blocked", "blue")
+            db.log_scored_event(
+                session_id, user["id"], "blocked", action, "blocked_by_patch",
+                event_kind="attack_blocked",
+                blue_delta=blocked_rule["delta"] if blocked_rule else 0,
+                reason="Blocked attack applies attack_blocked rule",
+            )
             emit_feed(session_id, f"{spec['label']} BLOCKED — Blue Team patch is holding",
                       "defence", user)
             return {"ok": False, "blocked": True,
@@ -2107,7 +2157,7 @@ def perform_attack(session_id, user, action, via_rogue=False):
                                  f"{max_targets} simultaneous target(s)"}
         r["cooldowns"][action] = now
 
-    severity = DIFFICULTY_SEVERITY.get(sess["difficulty"], "HIGH")
+    severity = sm.get_difficulty_profile(sess["difficulty"])["default_severity"]
     updates = {}
     gateway_ok = True
 
@@ -2140,10 +2190,12 @@ def perform_attack(session_id, user, action, via_rogue=False):
     if updates:
         db.update_state(session_id, **updates)
 
-    db.adjust_scores(session_id, red_delta=spec["score"], blue_delta=spec.get("blue", 0))
-    db.log_event(session_id, user["id"], "attack", action,
-                 json.dumps({"severity": severity, "via_rogue": via_rogue,
-                             "gateway_ok": gateway_ok}))
+    db.log_scored_event(
+        session_id, user["id"], "attack", action,
+        {"severity": severity, "via_rogue": via_rogue, "gateway_ok": gateway_ok},
+        event_kind=f"attack:{action}", red_delta=red_delta, blue_delta=blue_delta,
+        reason=score_rule["note"] if score_rule else "Default attack catalogue delta",
+    )
 
     state = emit_scores(session_id)
     emit_event(session_id, "attack_fired", {
@@ -2195,12 +2247,13 @@ def perform_defence(session_id, user, action, via_rogue=False):
 
     mult_key = "recovery_speed" if action in RECOVERY_ACTIONS else "security_strength"
     mult = STRENGTH_MULT.get(sess[mult_key] or 2, 1.0)
-    db.adjust_scores(session_id,
-                     red_delta=_scale_delta(spec["red"], mult),
-                     blue_delta=_scale_delta(spec["blue"], mult))
-    db.log_event(session_id, user["id"], "defence", action,
-                 json.dumps({"gateway_ok": gateway_ok, "mult": mult,
-                             "via_rogue": via_rogue}))
+    red_delta, blue_delta = scoring_service.defence_deltas(action, spec, mult)
+    db.log_scored_event(
+        session_id, user["id"], "defence", action,
+        {"gateway_ok": gateway_ok, "mult": mult, "via_rogue": via_rogue},
+        event_kind=f"defence:{action}", red_delta=red_delta, blue_delta=blue_delta,
+        reason="Editable defence delta with documented strength/recovery multiplier",
+    )
 
     state = emit_scores(session_id)
     emit_event(session_id, "defence_deployed", {
@@ -2328,8 +2381,15 @@ def api_hint():
                            error=f"hint budget exhausted ({used}/{sess['hint_budget']} used)")
 
     user = current_user()
-    db.log_event(sess["id"], user["id"], "hint", f"hint_{team}", message)
+    red_delta, blue_delta = scoring_service.hint_deltas(team)
+    db.log_scored_event(
+        sess["id"], user["id"], "hint", f"hint_{team}", message,
+        event_kind="hint_issued", red_delta=red_delta, blue_delta=blue_delta,
+        reason="Hint issued to authorised team; rule default is zero",
+    )
     db.save_chat(sess["id"], user["id"], team, f"[HINT] {message}")
+    emit_scores(sess["id"])
+    _check_red_win(sess["id"])
     payload = {"team": team, "message": message,
                "from": user["display_name"], "ts": time.strftime("%H:%M:%S")}
     emit_event(sess["id"], "hint_sent", payload, channel=team)
@@ -2427,16 +2487,20 @@ def api_rogue_severity():
     idx = SEVERITIES.index(state["severity"]) if state["severity"] in SEVERITIES else 0
     if direction == "up":
         idx = min(idx + 1, len(SEVERITIES) - 1)
-        db.adjust_scores(sess["id"], red_delta=5)
+        red_delta = 5
     elif direction == "down":
         idx = max(idx - 1, 0)
+        red_delta = 0
     else:
         return jsonify(ok=False, error="direction must be up or down")
     db.update_state(sess["id"], severity=SEVERITIES[idx])
 
     user = current_user()
-    db.log_event(sess["id"], user["id"], "severity_change", f"severity_{direction}",
-                 SEVERITIES[idx])
+    db.log_scored_event(
+        sess["id"], user["id"], "severity_change", f"severity_{direction}", SEVERITIES[idx],
+        event_kind="severity_change", red_delta=red_delta,
+        reason="Rogue severity increase preserves the existing +5 Red score",
+    )
     emit_scores(sess["id"])
     emit_feed(sess["id"], f"Severity {'escalated' if direction == 'up' else 'reduced'} "
                           f"to {SEVERITIES[idx]}", "system")
@@ -2485,14 +2549,14 @@ def api_rogue_nudge():
     blocked = _guard_lobby(sess["id"], "rogue_nudge")
     if blocked:
         return blocked
-    delta = 5 if direction == "support" else -5
-    if team == "red":
-        db.adjust_scores(sess["id"], red_delta=delta)
-    else:
-        db.adjust_scores(sess["id"], blue_delta=delta)
+    red_delta, blue_delta = scoring_service.rogue_nudge_deltas(team, direction)
 
     user = current_user()
-    db.log_event(sess["id"], user["id"], "severity_change", f"rogue_{direction}_{team}")
+    db.log_scored_event(
+        sess["id"], user["id"], "score", f"rogue_{direction}_{team}",
+        event_kind="rogue_nudge", red_delta=red_delta, blue_delta=blue_delta,
+        reason="Rogue authorised bounded score nudge",
+    )
     emit_scores(sess["id"])
     _check_red_win(sess["id"])
     return jsonify(ok=True)
@@ -2805,9 +2869,24 @@ def ari_ticker():
 
 
 # ─── Background scoring ticker ───────────────────────────────────────
+def _evaluate_score_tick(sess, runtime, state, now):
+    """单次 tick 判定供线程与离线验收共用；暂停会话不会传入此函数。"""
+    if not state["active_attack"] or runtime["isolated"] or state["red_score"] >= 100:
+        return False, 0
+    profile = sm.get_difficulty_profile(sess["difficulty"])
+    if runtime["last_score_tick"] == 0.0:
+        runtime["last_score_tick"] = now
+        return False, 0
+    if now - runtime["last_score_tick"] < profile["tick_interval_seconds"]:
+        return False, 0
+    runtime["last_score_tick"] = now
+    rule = db.get_score_rule("passive_tick", "red")
+    return True, (rule["delta"] if rule else 0)
+
+
 def score_ticker():
     """+1 red while an attack is running undefended. The interval between
-    ticks comes from the session's difficulty (TICK_INTERVALS); the loop
+    ticks comes from the persisted difficulty profile; the loop
     itself runs at 1s resolution and fires per session when its interval
     has elapsed."""
     while True:
@@ -2820,17 +2899,17 @@ def score_ticker():
                 if (not state["active_attack"] or r["isolated"]
                         or state["red_score"] >= 100):
                     continue
-                interval = TICK_INTERVALS.get(sess["difficulty"], 5)
-                if r["last_score_tick"] == 0.0:
-                    # attack was already running when the server started —
-                    # anchor the clock now instead of awarding an instant point
-                    r["last_score_tick"] = now
-                    continue
-                if now - r["last_score_tick"] >= interval:
-                    r["last_score_tick"] = now
-                    db.adjust_scores(sess["id"], red_delta=1)
-                    emit_scores(sess["id"])
-                    _check_red_win(sess["id"])
+                tick_due, red_delta = _evaluate_score_tick(sess, r, state, now)
+                if tick_due:
+                    if red_delta:
+                        db.log_scored_event(
+                            sess["id"], None, "score", "passive_tick",
+                            {"difficulty": sess["difficulty"]},
+                            event_kind="passive_tick", red_delta=red_delta,
+                            reason="Configured passive tick while attack is active and undefended",
+                        )
+                        emit_scores(sess["id"])
+                        _check_red_win(sess["id"])
         except Exception as e:
             print(f"[TICKER] error: {e}")
 

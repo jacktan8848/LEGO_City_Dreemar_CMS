@@ -82,7 +82,7 @@
       <form id="announce-form" class="stack-form">
         <input id="announce-text" maxlength="200" placeholder="Type an announcement for all participants…" required>
         <div class="btn-row">
-          <select id="announce-severity">
+          <select id="announce-severity" aria-label="Announcement severity">
             <option>LOW</option><option selected>MEDIUM</option><option>HIGH</option><option>CRITICAL</option>
           </select>
           <button class="btn btn-primary" type="submit">Broadcast to city</button>
@@ -95,7 +95,7 @@
       <form id="hint-form" class="stack-form">
         <input id="hint-message" maxlength="300" placeholder="Type a private hint…" required>
         <div class="btn-row">
-          <select id="hint-team"><option value="red">→ Red Team</option><option value="blue">→ Blue Team</option></select>
+          <select id="hint-team" aria-label="Hint recipient team"><option value="red">→ Red Team</option><option value="blue">→ Blue Team</option></select>
           <button class="btn btn-primary" type="submit">Send hint</button>
         </div>
       </form>

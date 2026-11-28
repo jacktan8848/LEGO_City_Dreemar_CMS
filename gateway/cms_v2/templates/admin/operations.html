@@ -26,20 +26,31 @@
       <tr><td>Gateway reachable</td><td id="diag-gateway">{{ 'Yes' if diagnostics.gateway_reachable else 'No — check the local gateway' }}</td></tr>
       <tr><td>Database ({{ diagnostics.database.path_name }})</td><td id="diag-database">{{ diagnostics.database.integrity }}</td></tr>
       <tr><td>Audit chain</td><td id="diag-audit">{{ 'Valid' if diagnostics.audit_chain.ok else 'Broken at ID ' ~ diagnostics.audit_chain.broken_id }}</td></tr>
-      <tr><td>Last event</td><td id="diag-last-event">{{ diagnostics.last_event_ts or 'No events yet' }}</td></tr>
-      <tr><td>Schema version</td><td id="diag-version">{{ diagnostics.version.schema_version }}</td></tr>
+      <tr><th scope="row">Last successful gateway message (UTC)</th><td id="diag-last-event">{{ diagnostics.last_event_ts or 'No successful gateway response yet' }}</td></tr>
+      <tr><th scope="row">Recoverable errors / unresolved</th><td id="diag-errors">{{ diagnostics.recoverable_error_count }} / {{ diagnostics.unresolved_error_count }}</td></tr>
+      <tr><th scope="row">Schema version</th><td id="diag-version">{{ diagnostics.version.schema_version }}</td></tr>
       <tr><td>Users / sessions / audit</td><td id="diag-counts">{{ diagnostics.counts.users }} / {{ diagnostics.counts.sessions }} / {{ diagnostics.counts.audit_entries }}</td></tr>
     </tbody></table>
+    <div id="diagnostic-warning" class="alert-error" role="alert" {{ '' if diagnostics.unresolved_error_count else 'hidden' }}>
+      Local gateway errors need attention. CMS classroom play and local recording remain available.
+    </div>
+    <table class="table" style="margin-top:1rem"><caption>Recent recoverable errors</caption>
+      <thead><tr><th>Time</th><th>Component</th><th>Error</th><th>Status</th></tr></thead>
+      <tbody id="diagnostic-error-rows">{% for error in diagnostics.recent_errors %}
+      <tr><td>{{ error.occurred_at }}</td><td>{{ error.component }}</td><td>{{ error.message }}</td><td>{{ 'Resolved ' ~ error.resolved_at if error.resolved_at else 'Unresolved' }}</td></tr>
+      {% else %}<tr><td colspan="4" class="muted">No recorded errors.</td></tr>{% endfor %}</tbody>
+    </table>
   </div>
 
   <div class="panel">
-    <div class="panel-title">Service Configuration</div>
+    <div class="panel-title">Service Configuration <span class="badge">SECRETS ENCRYPTED AT REST</span></div>
+    <p class="muted">Secret values use AES-256-GCM with a separate local key (fingerprint {{ diagnostics.secret_storage.key_fingerprint }}). Database-only disclosure protection: restrict the deployment directory and key ACL. Never email the database and key together. Key rotation requires a documented maintenance procedure.</p>
     <table class="table">
       <thead><tr><th>Key</th><th>Value</th><th>Type</th><th></th></tr></thead>
       <tbody>{% for item in config %}
         <tr>
           <td>{{ item.key }}{% if item.is_secret %}<em class="muted"> secret</em>{% endif %}</td>
-          <td><input id="config-value-{{ loop.index }}" value="{{ '' if item.is_secret else item.value }}" placeholder="{{ 'Enter new secret (not displayed)' if item.is_secret else '' }}" {% if item.is_secret %}type="password" autocomplete="new-password"{% endif %}></td>
+          <td><input aria-label="New value for {{ item.key }}" id="config-value-{{ loop.index }}" value="{{ '' if item.is_secret else item.value }}" placeholder="{{ 'Enter new secret (not displayed)' if item.is_secret else '' }}" {% if item.is_secret %}type="password" autocomplete="new-password"{% endif %}></td>
           <td>{{ item.value_type }}</td>
           <td><button class="btn btn-sm btn-ghosted" data-config-key="{{ item.key }}" data-config-index="{{ loop.index }}" data-secret="{{ item.is_secret }}">Save</button></td>
         </tr>
@@ -48,8 +59,8 @@
     </table>
     <form id="config-form" class="stack-form" style="margin-top: 1rem;">
       <div class="panel-title">Add / Update Setting</div>
-      <input id="config-key" placeholder="Configuration key" required maxlength="100">
-      <input id="config-new-value" placeholder="Value" required>
+      <label for="config-key">Configuration key</label><input id="config-key" required maxlength="100">
+      <label for="config-new-value">New value</label><input id="config-new-value" required>
       <label class="checkline"><input type="checkbox" id="config-secret"> Treat as secret (value is never displayed)</label>
       <button class="btn btn-primary" type="submit">Save setting</button>
     </form>
@@ -72,7 +83,7 @@
       {% for name, description in ari_contract.items() %}<tr><td><code>{{ name }}</code></td><td>{{ description }}</td></tr>{% endfor %}
     </tbody></table>
     <form id="ari-test-form" class="btn-row">
-      <input id="ari-session-id" type="number" min="1" placeholder="Session ID" required>
+      <label for="ari-session-id">Session ID</label><input id="ari-session-id" type="number" min="1" required>
       <button class="btn btn-ghosted" type="submit">Test placeholder</button>
     </form>
     <div id="ari-result" class="hintline" role="status"></div>
@@ -101,7 +112,18 @@ document.getElementById("refresh-diagnostics").onclick = async () => {
   document.getElementById("diag-gateway").textContent = d.gateway_reachable ? "Yes" : "No — check the local gateway";
   document.getElementById("diag-database").textContent = d.database.integrity;
   document.getElementById("diag-audit").textContent = d.audit_chain.ok ? "Valid" : `Broken at ID ${d.audit_chain.broken_id}`;
-  document.getElementById("diag-last-event").textContent = d.last_event_ts || "No events yet";
+  document.getElementById("diag-last-event").textContent = d.last_event_ts || "No successful gateway response yet";
+  document.getElementById("diag-errors").textContent = `${d.recoverable_error_count} / ${d.unresolved_error_count}`;
+  const errorRows = document.getElementById("diagnostic-error-rows"); errorRows.replaceChildren();
+  d.recent_errors.forEach(error => {
+    const row = document.createElement("tr");
+    [error.occurred_at, error.component, error.message, error.resolved_at ? `Resolved ${error.resolved_at}` : "Unresolved"].forEach(text => {
+      const cell = document.createElement("td"); cell.textContent = text; row.appendChild(cell);
+    });
+    errorRows.appendChild(row);
+  });
+  if (!d.recent_errors.length) errorRows.innerHTML = '<tr><td colspan="4" class="muted">No recorded errors.</td></tr>';
+  document.getElementById("diagnostic-warning").hidden = d.unresolved_error_count === 0;
   document.getElementById("diag-version").textContent = d.version.schema_version;
   document.getElementById("diag-counts").textContent = `${d.counts.users} / ${d.counts.sessions} / ${d.counts.audit_entries}`;
   toast("Diagnostics refreshed", "ok");

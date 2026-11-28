@@ -79,30 +79,31 @@ def restore_database(path, actor_id=None):
 
 # ─── CMS-064 Web 诊断（脱敏，不泄露密钥/凭证）─────────────────────
 def diagnostics():
-    """聚合运行状态供管理员诊断页。绝不包含密码哈希、session_token、secret 配置值。"""
+    """真实探测记录网关状态；输出只含脱敏摘要，不含密钥或用户凭证。"""
     import gateway_client as gw
-    # 网关状态（fire-and-forget 探测，气隙下超时属正常）
-    gateway_ok = False
-    try:
-        import requests
-        gateway_ok = requests.get(f"{gw.GATEWAY_URL}/status", timeout=1).ok
-    except Exception:
-        gateway_ok = False
-
-    # 最后一条成功消息时间（最近一次事件/公告）
-    last_event = db.query(
-        "SELECT MAX(ts) AS ts FROM events", one=True)
-    # 迁移与审计链健康
+    gateway_ok = gw._get("/status")
     ok, broken = db.verify_audit_chain()
-    config = db.list_config(include_secrets=False)  # 密项已脱敏
-
+    errors = [dict(row) for row in db.recent_system_errors()]
+    unresolved = [row for row in errors if row["resolved_at"] is None]
+    last_success = db.last_gateway_success()
+    config = db.list_config()
     return {
         "gateway_reachable": bool(gateway_ok),
         "database": {"path_name": Path(db.DB_PATH).name,
                      "integrity": _quick_integrity()},
         "audit_chain": {"ok": ok, "broken_id": broken},
-        "last_event_ts": last_event["ts"] if last_event else None,
-        "config": config,  # 已脱敏
+        "last_event_ts": last_success["value"] if last_success else None,
+        "last_success_message": last_success,
+        "recoverable_error_count": len([e for e in errors if e["recoverable"]]),
+        "unresolved_error_count": len(unresolved),
+        "recent_errors": errors,
+        "config": config,
+        "secret_storage": {
+            "format": "AES-256-GCM",
+            "key_fingerprint": db.get_config_key_fingerprint(),
+            "key_storage": "external local key, not the database or its backups",
+            "protection_boundary": "Database-only disclosure; restrict the deployment directory and key ACL too",
+        },
         "counts": {
             "users": db.query("SELECT COUNT(*) n FROM users", one=True)["n"],
             "sessions": db.query("SELECT COUNT(*) n FROM sessions", one=True)["n"],

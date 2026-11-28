@@ -3,3 +3,8 @@ flask-socketio
 flask-bcrypt
 simple-websocket
 requests
+paho-mqtt
+
+# 可选测试依赖（不影响 CMS 服务离线启动；Windows 验收 Chrome/axe 使用）
+# python -m pip install axe-playwright-python==0.1.9 cryptography==50.0.2
+# python -m playwright install chromium

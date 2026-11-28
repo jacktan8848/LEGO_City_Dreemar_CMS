@@ -8,6 +8,7 @@ validation, the merge service, download integrity and the audit trail.
 import io
 import json
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import database as db
 import placement_service as ps
 import app as app_module
 
+db.DB_PATH = Path(tempfile.mkdtemp(prefix="cms_placement10_")) / "cms.db"
 db.init_db()
 fails = 0
 created_ids = []

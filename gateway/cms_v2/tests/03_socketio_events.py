@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
+import os
 import time
 import threading
 import requests
 import socketio
 
-BASE = "http://127.0.0.1:5001"
+BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 results = []
 def check(name, cond, detail=""):
     results.append((name, bool(cond), detail))
     print(f"[{'PASS' if cond else 'FAIL'}] {name} {detail}")
+
+import sys
 
 def http_login(u, p):
     s = requests.Session()
@@ -40,6 +43,9 @@ class Listener:
                         return data
             time.sleep(0.2)
         return None
+    def last(self, event):
+        with self.lock:
+            return next((data for ev, data in reversed(self.events) if ev == event), None)
     def saw(self, event):
         with self.lock:
             return any(ev == event for ev, _ in self.events)
@@ -76,9 +82,16 @@ for L in (red, blue, staff):
 time.sleep(1.5)
 
 # 1. presence
-presence = staff.wait("presence_update", 6)
-check("presence_update", presence and set(ids[c] for c in ("red1", "blue1")).issubset(set(presence["online"])),
-      str(presence))
+expected = {ids["red1"], ids["blue1"]}
+deadline = time.time() + 6
+presence = None
+while time.time() < deadline:
+    candidate = staff.last("presence_update")
+    if candidate and expected.issubset(set(candidate["online"])):
+        presence = candidate
+        break
+    time.sleep(0.2)
+check("presence_update", presence is not None, str(presence))
 
 # 2. timer
 t = staff.wait("timer_update", 5)
@@ -92,7 +105,7 @@ check("event_logged (attack feed)", staff.wait("event_logged", 6) is not None)
 
 # 4. announcement -> announcement + stats_update
 teacher.post(BASE + "/api/announce", json={"text": "Test broadcast", "severity": "HIGH", "session_id": sid})
-ann = staff.wait("announcement", 6)
+ann = staff.wait("announcement", 6, text="Test broadcast")
 check("announcement event", ann and ann.get("text") == "Test broadcast", str(ann))
 check("stats_update after announcement", staff.wait("stats_update", 6) is not None)
 
@@ -120,9 +133,10 @@ teacher.post(BASE + f"/api/sessions/{sid}/params",
                    "security_strength": 3, "recovery_speed": 1, "hint_budget": 7, "ari_level": 1})
 check("params_changed event", staff.wait("params_changed", 6) is not None)
 
-# 9. ARI suggestion (best effort, ~18s window; ARI evaluates every 15s)
+# 9. ARI best-effort 仅观测；无规则命中时正确保持静默。确定性终局预警由 04 严格验证。
 ari = staff.wait("ari_suggestion", 18)
-check("ari_suggestion (best effort)", ari is not None, "(may stay silent if no rule matches)" if not ari else str(ari)[:80])
+print("[INFO] ari_suggestion best-effort:",
+      str(ari)[:100] if ari else "no rule matched; correctly silent")
 
 # 10. end session -> session_status + session_ended with report_url
 teacher.post(BASE + f"/api/sessions/{sid}/status", json={"status": "ended"})
@@ -138,3 +152,4 @@ for L in (red, blue, staff):
 fails = [n for n, ok, _ in results if not ok]
 print("\n==== SOCKETIO SUMMARY: %d/%d passed, failures=%s ====" %
       (len(results) - len(fails), len(results), fails))
+sys.exit(1 if fails else 0)

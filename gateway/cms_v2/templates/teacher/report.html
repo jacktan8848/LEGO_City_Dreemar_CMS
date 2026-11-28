@@ -169,7 +169,7 @@ document.getElementById("recompute-scores").onclick = async () => {
   const r = await fetch("/api/sessions/{{ sess.id }}/recompute_scores");
   const res = await r.json();
   document.getElementById("recompute-result").textContent = res.ok
-    ? `Deterministic replay: Red ${res.discrete_red}, Blue ${res.discrete_blue}. Live scores: Red ${res.live_red}, Blue ${res.live_blue}. Read-only check; live scores are not overwritten.`
+    ? `Complete replay (epoch ${res.epoch}): Red ${res.recomputed_red}, Blue ${res.recomputed_blue} across ${res.scored_event_count} scored events. Live: Red ${res.live_red}, Blue ${res.live_blue}. ${res.consistent ? 'Consistent.' : 'Difference detected.'} ${res.legacy_unverified_events.length} legacy events are labelled unverified. Read-only check; live scores are not overwritten.`
     : (res.error || "Recompute failed");
 };
 document.querySelectorAll("[data-annotate-event]").forEach(btn => btn.onclick = async () => {

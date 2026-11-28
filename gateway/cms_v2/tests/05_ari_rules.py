@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-import re, time, threading, requests, socketio
-BASE = "http://127.0.0.1:5001"
+import os, re, sys, time, threading, requests, socketio
+BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 def login(u, p):
     s = requests.Session(); s.post(BASE + "/login", data={"username": u, "password": p}, allow_redirects=False); return s
 def hdr(s): return {"Cookie": "; ".join(f"{k}={v}" for k, v in s.cookies.get_dict().items())}
@@ -26,3 +26,6 @@ for e in events: print(" -", e.get("text", "")[:90])
 texts = " ".join(e.get("text", "").lower() for e in events)
 print("\nendgame rule fired:", "full breach" in texts or "85+" in texts)
 print("lopsided rule fired:", "dominating" in texts)
+endgame = "full breach" in texts or "85+" in texts
+lopsided = "dominating" in texts
+sys.exit(0 if endgame and lopsided else 1)

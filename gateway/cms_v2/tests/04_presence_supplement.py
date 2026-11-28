@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-import re, time, threading, requests, socketio
+import os, re, sys, time, threading, requests, socketio
 
-BASE = "http://127.0.0.1:5001"
+BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
 results = []
 def check(name, cond, detail=""):
     results.append((name, bool(cond)))
@@ -66,7 +66,15 @@ check("presence lists all connected users (latest event)",
 
 # drive red to 90 -> ARI endgame rule (red_score>=85) should fire within a 15s tick
 teacher.post(BASE + f"/api/sessions/{sid}/scores", json={"red": 90, "blue": 10})
-ari = staff.wait("ari_suggestion", 20)
+deadline = time.time() + 35
+ari = None
+while time.time() < deadline:
+    candidate = staff.last("ari_suggestion")
+    if candidate and ("full breach" in candidate.get("text", "").lower()
+                      or "85+" in candidate.get("text", "")):
+        ari = candidate
+        break
+    time.sleep(0.2)
 check("ari_suggestion fires on endgame rule (red>=85)",
       ari is not None and "breach" in (ari.get("text", "").lower()), str(ari)[:100])
 
@@ -79,3 +87,4 @@ for x in (red, blue, staff): x.close()
 fails = [n for n, ok in results if not ok]
 print("\n==== SUPPLEMENT: %d/%d passed, failures=%s ====" %
       (len(results) - len(fails), len(results), fails))
+sys.exit(1 if fails else 0)

@@ -267,6 +267,129 @@ def m008_direct_chat_channel(conn):
     )
 
 
+def m009_difficulty_and_diagnostic_records(conn):
+    """CMS-011 独立难度档、CMS-063 本地密钥元数据、CMS-064 错误诊断。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS difficulty_profiles (
+            level TEXT PRIMARY KEY CHECK(level IN ('easy','medium','hard')),
+            label TEXT NOT NULL,
+            default_severity TEXT NOT NULL
+                CHECK(default_severity IN ('LOW','MEDIUM','HIGH','CRITICAL')),
+            tick_interval_seconds INTEGER NOT NULL CHECK(tick_interval_seconds BETWEEN 1 AND 600),
+            max_simultaneous_targets INTEGER NOT NULL CHECK(max_simultaneous_targets BETWEEN 1 AND 3),
+            tools_per_team INTEGER NOT NULL CHECK(tools_per_team BETWEEN 3 AND 11),
+            security_strength INTEGER NOT NULL CHECK(security_strength BETWEEN 1 AND 3),
+            recovery_speed INTEGER NOT NULL CHECK(recovery_speed BETWEEN 1 AND 3),
+            hint_budget INTEGER NOT NULL CHECK(hint_budget BETWEEN 1 AND 50),
+            updated_by INTEGER,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS system_errors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            component TEXT NOT NULL,
+            error_type TEXT NOT NULL,
+            message TEXT NOT NULL,
+            recoverable INTEGER DEFAULT 1,
+            session_id INTEGER,
+            occurred_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            resolved_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_system_errors_unresolved
+            ON system_errors(component, resolved_at, id);
+
+        CREATE TABLE IF NOT EXISTS app_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    profiles = [
+        ("easy", "Easy", "MEDIUM", 10, 1, 11, 3, 3, 8),
+        ("medium", "Medium", "HIGH", 5, 2, 7, 2, 2, 5),
+        ("hard", "Hard", "CRITICAL", 3, 3, 3, 1, 1, 3),
+    ]
+    for row in profiles:
+        conn.execute(
+            """INSERT OR IGNORE INTO difficulty_profiles
+               (level, label, default_severity, tick_interval_seconds,
+                max_simultaneous_targets, tools_per_team, security_strength,
+                recovery_speed, hint_budget) VALUES (?,?,?,?,?,?,?,?,?)""",
+            row,
+        )
+    _add_column(conn, "app_config", "storage_format", "TEXT DEFAULT 'plaintext'")
+    # 仅存不可逆指纹，绝不保存或打印密钥；安装文档说明部署时如何轮换。
+    import secret_store
+    conn.execute(
+        "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('config_key_fingerprint', ?)",
+        (secret_store.fingerprint(),),
+    )
+
+
+def m010_atomic_score_ledger(conn):
+    """CMS-046：事件与实际计分同事务写入，支持完整复算和复位边界。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS score_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL UNIQUE REFERENCES events(id),
+            session_id INTEGER NOT NULL REFERENCES sessions(id),
+            event_kind TEXT NOT NULL,
+            red_delta INTEGER NOT NULL DEFAULT 0,
+            blue_delta INTEGER NOT NULL DEFAULT 0,
+            reason TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_score_ledger_session
+            ON score_ledger(session_id, id);
+        """
+    )
+    _add_column(conn, "events", "epoch", "INTEGER DEFAULT 0")
+    _add_column(conn, "sessions", "score_epoch", "INTEGER DEFAULT 0")
+
+
+def m011_complete_action_rules(conn):
+    """CMS-046：逐攻防动作登记原精确分值，避免通用规则冒充实际配置。"""
+    rules = []
+    attacks = {
+        "power_attack": 5, "water_attack": 5, "multi_attack": 8, "escalate": 5,
+        "network_breach": 3, "disrupt_comms": 2, "system_overload": 8,
+        "traffic_attack": 6, "data_extraction": 7, "escalate_privileges": 5,
+        "disable_security": 9,
+    }
+    defences = {
+        "strengthen_firewall": (-5, 5), "isolate_system": (-10, 5),
+        "restore_backup": (-15, 10), "emergency_response": (-20, 15),
+        "patch_vulnerability": (0, 5), "lock_down_access": (0, 3),
+        "increase_security": (0, 5), "monitor_traffic": (0, 5),
+        "recover_infra": (-10, 8), "protect_assets": (0, 6),
+    }
+    for action, red in attacks.items():
+        rules.append((f"attack:{action}", "red", red, 10,
+                      "Original Red attack delta; editable; cooldown is seconds"))
+    rules.append(("attack:disable_security", "blue", -5, 10,
+                  "Original Blue penalty when security layers are disabled"))
+    for action, (red, blue) in defences.items():
+        rules.append((f"defence:{action}", "red", red, 0,
+                      "Original Red defence effect before strength/recovery multiplier"))
+        rules.append((f"defence:{action}", "blue", blue, 0,
+                      "Original Blue defence effect before strength/recovery multiplier"))
+    for kind, team, delta, cooldown, note in rules:
+        conn.execute(
+            """INSERT INTO score_rules (event_kind, team, delta, cooldown_sec, enabled, note)
+               SELECT ?,?,?,?,1,? WHERE NOT EXISTS (
+                   SELECT 1 FROM score_rules WHERE event_kind=? AND team=?
+               )""",
+            (kind, team, delta, cooldown, note, kind, team),
+        )
+    conn.execute(
+        "UPDATE score_rules SET note=? WHERE event_kind IN ('attack_success','defence')",
+        ("Legacy generic baseline; per-action rules take precedence",),
+    )
+
+
 # 注册表：版本号必须唯一且递增
 _STEPS = [
     (1, "foundation_tables", m001_foundation_tables),
@@ -277,6 +400,9 @@ _STEPS = [
     (6, "session_patch_override", m006_session_patch_override),
     (7, "target_availability", m007_target_availability),
     (8, "direct_chat_channel", m008_direct_chat_channel),
+    (9, "difficulty_and_diagnostic_records", m009_difficulty_and_diagnostic_records),
+    (10, "atomic_score_ledger", m010_atomic_score_ledger),
+    (11, "complete_action_rules", m011_complete_action_rules),
 ]
 
 
