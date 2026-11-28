@@ -22,6 +22,7 @@
       <span class="badge">Announcements: <span id="stat-announcements">{{ boot.announcementsMade }}</span></span>
       <span id="patch-badge" class="badge patch-badge hidden">Patch active <span id="patch-secs"></span></span>
       <a href="{{ url_for('teacher_sessions', session_id=sess.id) }}">Manage session →</a>
+      <a href="{{ url_for('teacher_operations', session_id=sess.id) }}">Oversight & battle overview →</a>
     </div>
   </div>
   <div class="chips">

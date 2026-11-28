@@ -14,17 +14,24 @@
 ======================================================================
 """
 
+import hashlib
 import json
+import secrets
 import sqlite3
+import threading
 from pathlib import Path
 
 from flask_bcrypt import generate_password_hash
 
+import migrations
+
 DB_PATH = Path(__file__).resolve().parent / "cms.db"
+# 单个 CMS 进程内串行化审计 append：读取链尾与插入必须作为一个原子步骤。
+_audit_append_lock = threading.Lock()
 
 ROLES     = ("dreemar_admin", "teacher", "red_team", "blue_team", "rogue_admin")
 TEAMS     = ("red", "blue", "observer")
-CHANNELS  = ("red", "blue", "global", "teacher_private")
+CHANNELS  = ("red", "blue", "global", "teacher_private", "direct")
 STATUSES  = ("waiting", "active", "paused", "ended")
 
 SCHEMA = """
@@ -180,6 +187,7 @@ def init_db():
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # 既有列的幂等补列（向后兼容旧库），保留不动
         _ensure_column(conn, "sessions", "time_limit_minutes", "INTEGER")
         _ensure_column(conn, "sessions", "time_remaining_seconds", "INTEGER")
         _ensure_column(conn, "sessions", "max_simultaneous_targets", "INTEGER DEFAULT 3")
@@ -190,6 +198,8 @@ def init_db():
         _ensure_column(conn, "sessions", "recovery_speed", "INTEGER DEFAULT 2")
         _ensure_column(conn, "sessions", "hint_budget", "INTEGER")
         _ensure_column(conn, "sessions", "ari_level", "INTEGER DEFAULT 1")
+        # 版本化迁移（CMS-061）：新增表/列与默认数据统一在此管理
+        migrations.run_all(conn)
         conn.commit()
     finally:
         conn.close()
@@ -236,8 +246,40 @@ def list_users():
 
 
 def set_password(user_id, password):
+    """改密即轮换 session_token，使该用户所有既有会话失效（CMS-004）。"""
     pw_hash = generate_password_hash(password).decode("utf-8")
-    execute("UPDATE users SET password_hash = ? WHERE id = ?", (pw_hash, user_id))
+    execute(
+        "UPDATE users SET password_hash = ?, session_token = ?, updated_at = CURRENT_TIMESTAMP "
+        "WHERE id = ?",
+        (pw_hash, secrets.token_hex(32), user_id),
+    )
+
+
+def set_user_disabled(user_id, disabled):
+    """CMS-003 停用/启用账号；停用后无法登录，既有会话由装饰器拦截。"""
+    execute(
+        "UPDATE users SET is_disabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (1 if disabled else 0, user_id),
+    )
+
+
+def update_user_profile(user_id, display_name=None):
+    """CMS-003 编辑账号资料（目前为可选显示名）。"""
+    if display_name is not None:
+        execute(
+            "UPDATE users SET display_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (display_name.strip() or None, user_id),
+        )
+
+
+def update_user_role(user_id, role):
+    """CMS-003 权限（角色）变更，仅限合法五角色。"""
+    if role not in ROLES:
+        raise ValueError(f"invalid role: {role}")
+    execute(
+        "UPDATE users SET role = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (role, user_id),
+    )
 
 
 def delete_user(user_id):
@@ -245,19 +287,65 @@ def delete_user(user_id):
     execute("DELETE FROM users WHERE id = ?", (user_id,))
 
 
+# ─── 数据保留与隐私（CMS-005） ───────────────────────────────────────
+def delete_training_records(session_id=None, older_than_days=None, actor_id=None):
+    """删除训练记录（事件/聊天/场景态），默认按保留期清理。
+
+    保留 users / audit_log / 账号结构；删除动作本身写入 data_retention_log。
+    返回受影响的会话 id 列表。
+    """
+    conn = connect()
+    try:
+        if session_id is not None:
+            target_ids = [session_id]
+        else:
+            if older_than_days is None:
+                older_than_days = get_config("retention_days", 180)
+            rows = conn.execute(
+                "SELECT id FROM sessions WHERE julianday(CURRENT_TIMESTAMP) - julianday(created_at) > ?",
+                (older_than_days,),
+            ).fetchall()
+            target_ids = [r["id"] for r in rows]
+        for sid in target_ids:
+            conn.execute("DELETE FROM events WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM incident_events WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM scenario_state WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM session_participants WHERE session_id = ?", (sid,))
+        conn.execute(
+            "INSERT INTO data_retention_log (action, scope, detail, actor_id) VALUES (?,?,?,?)",
+            ("delete_records", "training",
+             json.dumps({"session_ids": target_ids, "older_than_days": older_than_days},
+                        ensure_ascii=False),
+             actor_id),
+        )
+        conn.commit()
+        return target_ids
+    finally:
+        conn.close()
+
+
 # ─── Sessions ────────────────────────────────────────────────────────
 def create_session(name, created_by, difficulty="medium", time_limit_minutes=None,
                    max_simultaneous_targets=3, tools_per_team=11,
-                   security_strength=2, recovery_speed=2, hint_budget=None):
+                   security_strength=2, recovery_speed=2, hint_budget=None,
+                   class_identifier=None, scenario_type=None,
+                   planned_red=None, planned_blue=None, expiry_rule="end",
+                   attack_frequency=None, attack_strength=None,
+                   complication_trigger=None):
     session_id = execute(
         """INSERT INTO sessions
            (name, created_by, difficulty, time_limit_minutes,
             max_simultaneous_targets, tools_per_team,
-            security_strength, recovery_speed, hint_budget)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
+            security_strength, recovery_speed, hint_budget,
+            class_identifier, scenario_type, planned_red, planned_blue,
+            expiry_rule, attack_frequency, attack_strength, complication_trigger)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (name.strip(), created_by, difficulty, time_limit_minutes,
          max_simultaneous_targets, tools_per_team,
-         security_strength, recovery_speed, hint_budget),
+         security_strength, recovery_speed, hint_budget,
+         class_identifier, scenario_type, planned_red, planned_blue,
+         expiry_rule, attack_frequency, attack_strength, complication_trigger),
     )
     ensure_state(session_id)
     return session_id
@@ -267,6 +355,11 @@ SESSION_PARAM_FIELDS = {
     "difficulty", "max_simultaneous_targets", "tools_per_team",
     "security_strength", "recovery_speed", "hint_budget", "time_limit_minutes",
     "ari_level",
+    # CMS-007/012/014 会话扩展参数
+    "class_identifier", "scenario_type", "planned_red", "planned_blue",
+    "expiry_rule", "attack_frequency", "attack_strength", "complication_trigger",
+    # CMS-024 会话级补丁时长覆盖
+    "patch_duration_seconds",
 }
 
 
@@ -451,6 +544,76 @@ def count_events(session_id, event_type=None):
     return row["n"]
 
 
+def get_event(event_id):
+    return query("SELECT * FROM events WHERE id = ?", (event_id,), one=True)
+
+
+def annotate_event(event_id, annotation, user_id):
+    """CMS-031 逐事故批注：写回 events.annotation，并留独立审计关联。
+
+    返回更新后的事件行；事件不存在返回 None。批注本身不可由应用层删除。
+    """
+    row = get_event(event_id)
+    if not row:
+        return None
+    execute(
+        "UPDATE events SET annotation = ? WHERE id = ?",
+        (annotation.strip(), event_id),
+    )
+    return get_event(event_id)
+
+
+def list_annotated_events(session_id):
+    """供报告/复盘读取所有带批注的事故。"""
+    return query(
+        """SELECT e.*, u.display_name, u.username
+           FROM events e LEFT JOIN users u ON u.id = e.user_id
+           WHERE e.session_id = ? AND e.annotation IS NOT NULL AND e.annotation != ''
+           ORDER BY e.id""",
+        (session_id,),
+    )
+
+
+def last_activity_per_user(session_id):
+    """CMS-027 每个参与人的最近一条动作（类型/动作/时间），无动作返回 None。"""
+    rows = query(
+        """SELECT e.user_id, e.event_type, e.action, e.ts AS last_ts,
+                  e.detail
+           FROM events e
+           JOIN (SELECT user_id, MAX(id) AS max_id FROM events
+                 WHERE session_id = ? GROUP BY user_id) m
+             ON m.max_id = e.id
+           WHERE e.session_id = ?""",
+        (session_id, session_id),
+    )
+    return {r["user_id"]: dict(r) for r in rows}
+
+
+def oversight_roster(session_id, online_user_ids=None):
+    """CMS-027 教师监督名单：逐人队伍、在线状态、最近活动与掉线判定。
+
+    online_user_ids 来自 Socket.IO presence（在线 socket 用户集合）。
+    """
+    online_user_ids = set(online_user_ids or [])
+    last = last_activity_per_user(session_id)
+    roster = []
+    for p in list_participants(session_id):
+        uid = p["user_id"]
+        activity = last.get(uid)
+        roster.append({
+            "user_id": uid,
+            "username": p["username"],
+            "display_name": p["display_name"],
+            "role": p["role"],
+            "team": p["team"],
+            "online": uid in online_user_ids,
+            "last_event_type": activity["event_type"] if activity else None,
+            "last_action": activity["action"] if activity else None,
+            "last_ts": activity["last_ts"] if activity else None,
+        })
+    return roster
+
+
 def student_breakdown(session_id):
     """Per-participant action counts for the post-battle report."""
     return query(
@@ -501,12 +664,19 @@ def blocked_stats(session_id):
 
 
 # ─── Chat ────────────────────────────────────────────────────────────
-def save_chat(session_id, user_id, channel, message):
+def save_chat(session_id, user_id, channel, message,
+              recipient_id=None, delivery_status="delivered"):
     if channel not in CHANNELS:
         raise ValueError(f"invalid channel: {channel}")
+    # CMS-039 私聊必须指定收件人；非私聊不允许带 recipient_id
+    if channel == "direct" and recipient_id is None:
+        raise ValueError("direct message requires a recipient_id")
     return execute(
-        "INSERT INTO chat_messages (session_id, user_id, channel, message) VALUES (?,?,?,?)",
-        (session_id, user_id, channel, message),
+        """INSERT INTO chat_messages
+           (session_id, user_id, channel, message, recipient_id, delivery_status)
+           VALUES (?,?,?,?,?,?)""",
+        (session_id, user_id, channel, message,
+         recipient_id if channel == "direct" else None, delivery_status),
     )
 
 
@@ -520,6 +690,58 @@ def recent_chat(session_id, channels, limit=80):
         (session_id, *channels, limit),
     )
     return list(reversed(rows))
+
+
+def direct_messages(session_id, user_a, user_b, limit=200):
+    """CMS-039 两名用户之间的私聊（双向），按时间正序，供双方收件查看。"""
+    rows = query(
+        """SELECT c.*, u.display_name, u.username, u.role
+           FROM chat_messages c JOIN users u ON u.id = c.user_id
+           WHERE c.session_id = ? AND c.channel = 'direct'
+             AND ((c.user_id = ? AND c.recipient_id = ?)
+               OR (c.user_id = ? AND c.recipient_id = ?))
+           ORDER BY c.id DESC LIMIT ?""",
+        (session_id, user_a, user_b, user_b, user_a, limit),
+    )
+    return list(reversed(rows))
+
+
+def list_direct_conversations(session_id, user_id):
+    """某用户参与的所有私聊对手 id 列表（收件箱）。"""
+    rows = query(
+        """SELECT DISTINCT
+               CASE WHEN user_id = ? THEN recipient_id ELSE user_id END AS peer_id
+           FROM chat_messages
+           WHERE session_id = ? AND channel = 'direct'
+             AND (user_id = ? OR recipient_id = ?)""",
+        (user_id, session_id, user_id, user_id),
+    )
+    return [r["peer_id"] for r in rows if r["peer_id"] is not None]
+
+
+def chat_history(session_id, channels=None, limit=1000):
+    """CMS-041 授权通信历史查询（权限过滤在路由层做）。带投递状态与收件人。"""
+    if channels:
+        placeholders = ",".join("?" * len(channels))
+        return query(
+            f"""SELECT c.*, u.display_name, u.username, u.role,
+                       ru.display_name AS recipient_name
+                FROM chat_messages c
+                JOIN users u ON u.id = c.user_id
+                LEFT JOIN users ru ON ru.id = c.recipient_id
+                WHERE c.session_id = ? AND c.channel IN ({placeholders})
+                ORDER BY c.id DESC LIMIT ?""",
+            (session_id, *channels, limit),
+        )
+    return query(
+        """SELECT c.*, u.display_name, u.username, u.role,
+                  ru.display_name AS recipient_name
+           FROM chat_messages c
+           JOIN users u ON u.id = c.user_id
+           LEFT JOIN users ru ON ru.id = c.recipient_id
+           WHERE c.session_id = ? ORDER BY c.id DESC LIMIT ?""",
+        (session_id, limit),
+    )
 
 
 def chat_counts_by_channel(session_id):
@@ -547,6 +769,8 @@ def get_state(session_id):
 
 ALLOWED_STATE_FIELDS = {
     "power_status", "water_status", "red_score", "blue_score", "severity", "active_attack",
+    # CMS-034 并发症目标可用性
+    "target_availability", "active_complication",
 }
 
 
@@ -575,6 +799,22 @@ def adjust_scores(session_id, red_delta=0, blue_delta=0):
     )
     state = get_state(session_id)
     return state["red_score"], state["blue_score"]
+
+
+def reset_scenario_state(session_id):
+    """CMS-010 复位场景态：水电安全、分数归零、严重度 LOW、无活跃攻击。
+
+    保留会话定义与参与者；该会话的事件/聊天历史保留（reset 本身另记一条事件）。
+    """
+    ensure_state(session_id)
+    execute(
+        """UPDATE scenario_state SET
+             power_status = 'secure', water_status = 'secure',
+             red_score = 0, blue_score = 0, severity = 'LOW',
+             active_attack = NULL, updated_at = CURRENT_TIMESTAMP
+           WHERE session_id = ?""",
+        (session_id,),
+    )
 
 
 # ─── Placement files (Unity L5 marker-relative poses) ───────────────
@@ -637,20 +877,364 @@ def delete_placement_file(file_id):
 
 
 # ─── Append-only audit log (CMS-062) ────────────────────────────────
-def write_audit(actor_id, actor_name, action, entity_type=None, entity_id=None, detail=None):
-    """Append an immutable audit entry. Never updated or removed by the app."""
-    return execute(
-        """INSERT INTO audit_log (actor_id, actor_name, action, entity_type, entity_id, detail)
-           VALUES (?,?,?,?,?,?)""",
-        (actor_id, actor_name, action, entity_type, entity_id,
-         json.dumps(detail, ensure_ascii=False) if isinstance(detail, (dict, list)) else detail),
+def _audit_hash(prev_hash, payload):
+    """确定性 SHA-256 链：每条记录的哈希含上一条哈希，形成防篡改链。"""
+    material = (prev_hash or "") + "|" + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def write_audit(actor_id, actor_name, action, entity_type=None, entity_id=None,
+                detail=None, ip=None, session_id=None, result="allowed"):
+    """Append an immutable audit entry with a verifiable hash chain.
+
+    应用层不提供对 audit_log 的 UPDATE/DELETE 入口；每行保存 prev_hash 与
+    row_hash，可由 verify_audit_chain() 校验是否被外部改动。
+    """
+    stored_detail = (
+        json.dumps(detail, ensure_ascii=False) if isinstance(detail, (dict, list)) else detail
     )
+    conn = connect()
+    try:
+        with _audit_append_lock:
+            last = conn.execute(
+                "SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = last["row_hash"] if last else None
+            payload = {
+                "actor_id": actor_id, "actor_name": actor_name, "action": action,
+                "entity_type": entity_type, "entity_id": entity_id,
+                "detail": stored_detail, "ip": ip, "session_id": session_id, "result": result,
+            }
+            row_hash = _audit_hash(prev_hash, payload)
+            cur = conn.execute(
+                """INSERT INTO audit_log
+                   (actor_id, actor_name, action, entity_type, entity_id, detail,
+                    ip, session_id, result, prev_hash, row_hash)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (actor_id, actor_name, action, entity_type, entity_id, stored_detail,
+                 ip, session_id, result, prev_hash, row_hash),
+            )
+            conn.commit()
+            return cur.lastrowid
+    finally:
+        conn.close()
 
 
 def list_audit(limit=200):
     return query(
         "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
     )
+
+
+def verify_audit_chain():
+    """重算哈希链，返回 (ok, broken_id_or_None)。
+
+    升级前写入的遗留审计行没有哈希列，作为链边界跳过；自首个含 row_hash
+    的行起严格校验，确保机制上线后的任何篡改都能被发现。
+    """
+    rows = query("SELECT * FROM audit_log ORDER BY id")
+    prev_hash = None
+    for r in rows:
+        # 遗留行（哈希机制上线前）：不参与校验，并作为新链的边界
+        if not r["row_hash"]:
+            prev_hash = None
+            continue
+        payload = {
+            "actor_id": r["actor_id"], "actor_name": r["actor_name"],
+            "action": r["action"], "entity_type": r["entity_type"],
+            "entity_id": r["entity_id"], "detail": r["detail"],
+            "ip": r["ip"], "session_id": r["session_id"], "result": r["result"],
+        }
+        expect = _audit_hash(prev_hash, payload)
+        if r["prev_hash"] != prev_hash or r["row_hash"] != expect:
+            return False, r["id"]
+        prev_hash = r["row_hash"]
+    return True, None
+
+
+def export_audit(limit=10000):
+    """导出审计为 dict 列表（供 CSV/报告导出，不含任何密钥）。"""
+    rows = query("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
+    return [dict(r) for r in rows]
+
+
+# ─── 统一服务配置 app_config（CMS-063/005/024/001） ──────────────────
+def get_config(key, default=None):
+    row = query("SELECT * FROM app_config WHERE key = ?", (key,), one=True)
+    if row is None:
+        return default
+    return _cast_config(row["value"], row["value_type"])
+
+
+def _cast_config(value, vtype):
+    if value is None:
+        return None
+    if vtype == "int":
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    if vtype == "bool":
+        return str(value) in ("1", "true", "True", "yes")
+    if vtype == "json":
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return value
+
+
+def set_config(key, value, updated_by=None, value_type=None, is_secret=None):
+    existing = query("SELECT * FROM app_config WHERE key = ?", (key,), one=True)
+    if isinstance(value, bool):
+        value, value_type = ("1" if value else "0"), "bool"
+    elif isinstance(value, int):
+        value, value_type = str(value), "int"
+    elif isinstance(value, (dict, list)):
+        value, value_type = json.dumps(value, ensure_ascii=False), "json"
+    else:
+        value = str(value)
+        value_type = value_type or (existing["value_type"] if existing else "str")
+    if is_secret is None:
+        is_secret = existing["is_secret"] if existing else 0
+    if existing:
+        execute(
+            "UPDATE app_config SET value=?, value_type=?, is_secret=?, updated_by=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE key=?",
+            (value, value_type, is_secret, updated_by, key),
+        )
+    else:
+        execute(
+            "INSERT INTO app_config (key, value, value_type, is_secret, updated_by) "
+            "VALUES (?,?,?,?,?)",
+            (key, value, value_type, is_secret, updated_by),
+        )
+
+
+def list_config(include_secrets=False):
+    sql = "SELECT * FROM app_config ORDER BY key"
+    rows = query(sql)
+    out = []
+    for r in rows:
+        d = dict(r)
+        if d["is_secret"] and not include_secrets:
+            d["value"] = "********"  # 密项不回显明文
+        else:
+            d["value"] = _cast_config(d["value"], d["value_type"])
+        out.append(d)
+    return out
+
+
+# ─── 可编辑计分规则 score_rules（CMS-046） ───────────────────────────
+def list_score_rules(enabled_only=False):
+    sql = "SELECT * FROM score_rules"
+    if enabled_only:
+        sql += " WHERE enabled = 1"
+    return query(sql + " ORDER BY id")
+
+
+def get_score_rule(event_kind, team=None):
+    if team:
+        return query(
+            "SELECT * FROM score_rules WHERE event_kind=? AND team=? AND enabled=1",
+            (event_kind, team), one=True,
+        )
+    return query(
+        "SELECT * FROM score_rules WHERE event_kind=? AND enabled=1 ORDER BY id LIMIT 1",
+        (event_kind,), one=True,
+    )
+
+
+def update_score_rule(rule_id, delta=None, enabled=None, cooldown_sec=None):
+    fields, args = [], []
+    if delta is not None:
+        fields.append("delta=?"); args.append(int(delta))
+    if enabled is not None:
+        fields.append("enabled=?"); args.append(1 if enabled else 0)
+    if cooldown_sec is not None:
+        fields.append("cooldown_sec=?"); args.append(int(cooldown_sec))
+    if not fields:
+        return
+    args.append(rule_id)
+    execute(f"UPDATE score_rules SET {', '.join(fields)} WHERE id=?", args)
+
+
+# ─── canonical 事件 incident_events（1D.5，CMS-053/057 地基） ─────────
+def record_incident_event(*, event_id, session_id, scenario, action, level,
+                          event_time, source, actor_id=None, metadata=None,
+                          origin="mock"):
+    """幂等写入：相同 event_id 不重复插入，返回 (row_id, was_duplicate)。"""
+    existing = query(
+        "SELECT id FROM incident_events WHERE event_id=?", (event_id,), one=True
+    )
+    if existing:
+        return existing["id"], True
+    meta = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
+    row_id = execute(
+        """INSERT INTO incident_events
+           (event_id, session_id, scenario, action, level, event_time,
+            source, actor_id, metadata, origin)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (event_id, session_id, scenario, action, level, event_time,
+         source, actor_id, meta, origin),
+    )
+    return row_id, False
+
+
+def list_incident_events(session_id, limit=None):
+    sql = "SELECT * FROM incident_events WHERE session_id=? ORDER BY id"
+    if limit:
+        return query(sql + f" LIMIT {int(limit)}", (session_id,))
+    return query(sql, (session_id,))
+
+
+# ─── 会话模板 session_templates（CMS-015） ───────────────────────────
+TEMPLATE_PARAM_KEYS = (
+    "difficulty", "time_limit_minutes", "max_simultaneous_targets", "tools_per_team",
+    "security_strength", "recovery_speed", "hint_budget", "class_identifier",
+    "scenario_type", "planned_red", "planned_blue", "expiry_rule",
+    "attack_frequency", "attack_strength", "complication_trigger",
+)
+
+
+def create_session_template(name, payload, created_by):
+    return execute(
+        "INSERT INTO session_templates (name, payload, created_by) VALUES (?,?,?)",
+        (name.strip(), json.dumps(payload, ensure_ascii=False), created_by),
+    )
+
+
+def list_session_templates():
+    return query("SELECT * FROM session_templates ORDER BY id DESC")
+
+
+def get_session_template(template_id):
+    return query("SELECT * FROM session_templates WHERE id=?", (template_id,), one=True)
+
+
+def delete_session_template(template_id):
+    execute("DELETE FROM session_templates WHERE id=?", (template_id,))
+
+
+# ─── 任务简报 mission_briefings（CMS-016）──────────────────────────
+def upsert_briefing(session_id, team, payload, updated_by=None):
+    """结构化简报（目标/扇区/阶段/约束/工具/进度），每会话每队一条。"""
+    if team not in ("red", "blue"):
+        raise ValueError("briefing team must be red or blue")
+    stored = json.dumps(payload, ensure_ascii=False)
+    return execute(
+        """INSERT INTO mission_briefings (session_id, team, payload)
+           VALUES (?,?,?)
+           ON CONFLICT(session_id, team) DO UPDATE SET
+             payload = excluded.payload, updated_at = CURRENT_TIMESTAMP""",
+        (session_id, team, stored),
+    )
+
+
+def get_briefing(session_id, team):
+    row = query(
+        "SELECT * FROM mission_briefings WHERE session_id=? AND team=?",
+        (session_id, team), one=True,
+    )
+    if not row:
+        return None
+    out = dict(row)
+    out["payload"] = json.loads(row["payload"])
+    return out
+
+
+# ─── 可编辑新闻/公告标题字段 bulletin_fields（CMS-032）──────────────
+def upsert_bulletin_field(field_key, headline, updated_by=None):
+    """按 key 新建或更新约定新闻标题字段，无需改源码即可维护。"""
+    return execute(
+        """INSERT INTO bulletin_fields (field_key, headline, updated_by)
+           VALUES (?,?,?)
+           ON CONFLICT(field_key) DO UPDATE SET
+             headline = excluded.headline,
+             updated_by = excluded.updated_by,
+             updated_at = CURRENT_TIMESTAMP""",
+        (field_key, headline, updated_by),
+    )
+
+
+def get_bulletin_field(field_key):
+    return query(
+        "SELECT * FROM bulletin_fields WHERE field_key = ?",
+        (field_key,), one=True,
+    )
+
+
+def list_bulletin_fields():
+    return query("SELECT * FROM bulletin_fields ORDER BY field_key")
+
+
+def delete_bulletin_field(field_key):
+    return execute("DELETE FROM bulletin_fields WHERE field_key = ?", (field_key,))
+
+
+# ─── Rogue 定时指令 scheduled_instructions（CMS-035）───────────────
+def schedule_instruction(session_id, team, text, run_at, created_by):
+    """创建定时指令；run_at 为 'YYYY-MM-DD HH:MM:SS' 字符串。"""
+    if team not in ("red", "blue", "global"):
+        raise ValueError("instruction team must be red, blue or global")
+    return execute(
+        """INSERT INTO scheduled_instructions
+           (session_id, team, text, run_at, done, created_by)
+           VALUES (?,?,?,?,0,?)""",
+        (session_id, team, text.strip(), run_at, created_by),
+    )
+
+
+def list_scheduled_instructions(session_id, include_done=True):
+    sql = "SELECT * FROM scheduled_instructions WHERE session_id=?"
+    if not include_done:
+        sql += " AND done=0"
+    return query(sql + " ORDER BY run_at", (session_id,))
+
+
+def due_instructions(now_iso):
+    """返回到达执行时间且未完成的指令（供后台调度轮询）。"""
+    return query(
+        "SELECT * FROM scheduled_instructions WHERE done=0 AND run_at <= ? ORDER BY run_at",
+        (now_iso,),
+    )
+
+
+def get_scheduled_instruction(instruction_id):
+    return query("SELECT * FROM scheduled_instructions WHERE id=?",
+                 (instruction_id,), one=True)
+
+
+def mark_instruction_done(instruction_id):
+    execute("UPDATE scheduled_instructions SET done=1 WHERE id=?", (instruction_id,))
+
+
+# ─── 10 点位健康聚合（CMS-022，基于 canonical 事件，B 类用模拟来源）──
+AR_SITE_IDS = ("W1", "W2", "W3", "W4", "W5", "P1", "P2", "P3", "P4", "P5")
+
+
+def site_health_overview(session_id):
+    """聚合 10 点位的当前等级/状态。B 类阶段从 incident_events(origin=mock)
+    与 scenario_state 推导；A 类接线后同一接口直接读真实事件。"""
+    sites = {site: {"site": site, "level": 0, "status": "secure",
+                    "last_source": None, "origin": None}
+             for site in AR_SITE_IDS}
+    for ev in list_incident_events(session_id):
+        site = None
+        meta = None
+        try:
+            meta = json.loads(ev["metadata"]) if ev["metadata"] else None
+        except (TypeError, ValueError):
+            meta = None
+        if meta and isinstance(meta, dict):
+            site = meta.get("site")
+        if site in sites and ev["level"] is not None:
+            sites[site]["level"] = ev["level"]
+            sites[site]["last_source"] = ev["source"]
+            sites[site]["origin"] = ev["origin"]
+            sites[site]["status"] = "compromised" if ev["level"] >= 4 else (
+                "under_attack" if ev["level"] > 0 else "secure")
+    return [sites[s] for s in AR_SITE_IDS]
 
 
 if __name__ == "__main__":

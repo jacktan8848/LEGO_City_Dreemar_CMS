@@ -1,0 +1,315 @@
+# -*- coding: utf-8 -*-
+"""
+======================================================================
+  Dreemar CMS — 版本化数据库迁移框架（CMS-061）
+======================================================================
+
+  设计目标（气隙 / SQLite / 无第三方迁移工具）：
+    * 每张库维护 schema_migrations 表，记录已应用版本；
+    * 迁移按版本号顺序执行，每个版本只应用一次；
+    * 全部 DDL 幂等（CREATE TABLE IF NOT EXISTS + 受保护 ALTER），
+      在全新库与已存在的旧库上都能安全运行；
+    * 不删除、不破坏既有 8 张表与既有数据。
+
+  由 database.init_db() 在基础 SCHEMA 建表后调用 run_all(conn)。
+  新增结构一律在本文件追加更高版本的迁移步骤，不要再回头改旧步骤。
+"""
+
+# 迁移版本号（整数，单调递增）。每个元组：(version, name, callable)
+# callable 签名：step(conn) -> None，仅允许 DDL / 幂等数据准备。
+
+
+def _has_column(conn, table, column):
+    cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+    return column in cols
+
+
+def _add_column(conn, table, column, decl):
+    """SQLite 不支持 ADD COLUMN IF NOT EXISTS，故先查信息架构再决定。"""
+    if not _has_column(conn, table, column):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+def _table_exists(conn, table):
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    return row is not None
+
+
+# ─── 迁移步骤 ────────────────────────────────────────────────────────
+
+def m001_foundation_tables(conn):
+    """批次0 地基：迁移登记表、统一配置、可编辑计分规则、canonical 事件表。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version    INTEGER PRIMARY KEY,
+            name       TEXT,
+            applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- CMS-063 统一服务配置（非密项明文；密项仅存密文引用，is_secret=1）
+        CREATE TABLE IF NOT EXISTS app_config (
+            key         TEXT PRIMARY KEY,
+            value       TEXT,
+            value_type  TEXT DEFAULT 'str',   -- str|int|bool|json|secret
+            is_secret   INTEGER DEFAULT 0,
+            updated_by  INTEGER,
+            updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- CMS-046 可编辑计分规则表（把 app.py 硬编码分值迁出，默认值 1:1 保留）
+        CREATE TABLE IF NOT EXISTS score_rules (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_kind   TEXT NOT NULL,       -- 事件种类
+            team         TEXT NOT NULL,       -- red|blue|any
+            delta        INTEGER NOT NULL,    -- 分值增量（带符号）
+            cooldown_sec INTEGER DEFAULT 0,   -- 同类事件冷却（秒），0 表示不限
+            enabled      INTEGER DEFAULT 1,
+            note         TEXT
+        );
+
+        -- 合同 1D.5 canonical 事件表；event_id 为幂等唯一键（CMS-053/057 地基）
+        CREATE TABLE IF NOT EXISTS incident_events (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id   TEXT UNIQUE NOT NULL,   -- 幂等键（1D.5 eventId）
+            session_id INTEGER,
+            scenario   TEXT,                  -- POWER_STATION_ATTACK|WATER_ATTACK
+            action     TEXT,                  -- SET_LEVEL|CLEAR|RESET|DEFEND|PAUSE
+            level      INTEGER,               -- 0-5
+            event_time TEXT,
+            source     TEXT,                  -- red|blue|teacher|rogue|tlr|simulator
+            actor_id   INTEGER,
+            metadata   TEXT,                  -- JSON
+            origin     TEXT DEFAULT 'mock',   -- mock|live|manual 显式标注（1D.5）
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- CMS-015 会话模板（配置快照，不含学生身份）
+        CREATE TABLE IF NOT EXISTS session_templates (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            name        TEXT NOT NULL,
+            payload     TEXT NOT NULL,        -- 会话参数 JSON 快照
+            created_by  INTEGER,
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- CMS-016 结构化任务简报
+        CREATE TABLE IF NOT EXISTS mission_briefings (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id  INTEGER,
+            team        TEXT NOT NULL,        -- red|blue
+            payload     TEXT NOT NULL,        -- 目标/扇区/阶段/约束/工具/进度 JSON
+            updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id, team)
+        );
+
+        -- CMS-032 可编辑新闻/公告标题字段（不改源码即可维护）
+        CREATE TABLE IF NOT EXISTS bulletin_fields (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            field_key   TEXT UNIQUE NOT NULL,
+            headline    TEXT,
+            updated_by  INTEGER,
+            updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- CMS-035 Rogue 定时指令
+        CREATE TABLE IF NOT EXISTS scheduled_instructions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id  INTEGER,
+            team        TEXT,                 -- red|blue|global
+            text        TEXT NOT NULL,
+            run_at      DATETIME NOT NULL,
+            done        INTEGER DEFAULT 0,
+            created_by  INTEGER,
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- CMS-005 数据保留/删除作业留痕
+        CREATE TABLE IF NOT EXISTS data_retention_log (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            action      TEXT NOT NULL,        -- cleanup|delete_records|policy_change
+            scope       TEXT,
+            detail      TEXT,
+            actor_id    INTEGER,
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+
+
+def m002_audit_and_column_extensions(conn):
+    """批次0 地基：审计哈希链列 + 各业务表向后兼容加列。"""
+    # CMS-062 审计增强：来源 IP、关联会话、结果、哈希链
+    _add_column(conn, "audit_log", "ip", "TEXT")
+    _add_column(conn, "audit_log", "session_id", "INTEGER")
+    _add_column(conn, "audit_log", "result", "TEXT")        # allowed|denied
+    _add_column(conn, "audit_log", "prev_hash", "TEXT")
+    _add_column(conn, "audit_log", "row_hash", "TEXT")
+
+    # CMS-003 账号停用
+    _add_column(conn, "users", "is_disabled", "INTEGER DEFAULT 0")
+
+    # CMS-007/012/014 会话扩展字段
+    _add_column(conn, "sessions", "class_identifier", "TEXT")
+    _add_column(conn, "sessions", "scenario_type", "TEXT")
+    _add_column(conn, "sessions", "planned_red", "INTEGER")
+    _add_column(conn, "sessions", "planned_blue", "INTEGER")
+    _add_column(conn, "sessions", "expiry_rule", "TEXT DEFAULT 'end'")
+    _add_column(conn, "sessions", "attack_frequency", "TEXT")
+    _add_column(conn, "sessions", "attack_strength", "TEXT")
+    _add_column(conn, "sessions", "complication_trigger", "TEXT")
+
+    # CMS-039/041 通信：定向私聊收件人、投递状态
+    _add_column(conn, "chat_messages", "recipient_id", "INTEGER")
+    _add_column(conn, "chat_messages", "delivery_status", "TEXT DEFAULT 'delivered'")
+
+    # CMS-031 逐事故批注
+    _add_column(conn, "events", "annotation", "TEXT")
+
+
+def m003_default_config(conn):
+    """CMS-063/005/024 默认配置项（存在则不覆盖，允许管理员后续修改）。"""
+    defaults = [
+        ("session_lifetime_minutes", "480", "int", 0),    # CMS-001 会话绝对有效期
+        ("idle_timeout_minutes", "60", "int", 0),          # CMS-001 空闲超时
+        ("retention_days", "180", "int", 0),               # CMS-005 训练数据保留期
+        ("patch_duration_seconds", "30", "int", 0),        # CMS-024 补丁时长（基线30s）
+        ("local_timezone", "Australia/Melbourne", "str", 0),
+        ("five_stage_timer_enabled", "0", "bool", 0),      # CMS-055 可选五段计时
+    ]
+    for key, value, vtype, is_secret in defaults:
+        conn.execute(
+            "INSERT OR IGNORE INTO app_config (key, value, value_type, is_secret) "
+            "VALUES (?,?,?,?)",
+            (key, value, vtype, is_secret),
+        )
+
+
+def m004_default_score_rules(conn):
+    """CMS-046 把既有硬编码分值 1:1 迁入可编辑规则表（只在空表时播种）。"""
+    count = conn.execute("SELECT COUNT(*) AS n FROM score_rules").fetchone()["n"]
+    if count:
+        return
+    # 与 app.py 既有玩法保持一致的默认规则（delta 带符号，team 为受益方）
+    rules = [
+        ("attack_success", "red", 10, 0, "成功攻击默认加分"),
+        ("attack_blocked", "blue", 5, 0, "攻击被补丁拦截，蓝方加分"),
+        ("defence", "blue", 8, 0, "成功防守动作"),
+        ("passive_tick", "red", 1, 0, "活跃且未防守时的被动红分（间隔随难度）"),
+        ("teacher_adjust", "any", 0, 0, "教师手动改分（数值由调用方给定）"),
+        ("rogue_nudge", "any", 5, 0, "Rogue 有限分数微调（支持+5/破坏-5）"),
+        ("hint_issued", "red", 0, 0, "提示本身不扣分，仅计数（预算控制）"),
+    ]
+    for kind, team, delta, cooldown, note in rules:
+        conn.execute(
+            "INSERT INTO score_rules (event_kind, team, delta, cooldown_sec, enabled, note) "
+            "VALUES (?,?,?,1,?,?)",
+            (kind, team, delta, cooldown, note),
+        )
+
+
+def m005_user_session_credentialing(conn):
+    """批次1：用户会话令牌（CMS-004 改密后旧凭证失效）与资料更新时间。"""
+    _add_column(conn, "users", "session_token", "TEXT")
+    _add_column(conn, "users", "updated_at", "DATETIME")
+
+
+def m006_session_patch_override(conn):
+    """批次3 CMS-024：会话级补丁时长覆盖（可空，空则读全局 app_config）。"""
+    _add_column(conn, "sessions", "patch_duration_seconds", "INTEGER")
+
+
+def m007_target_availability(conn):
+    """批次3 CMS-034：并发症导致的目标可用性状态（normal/degraded/offline）。"""
+    _add_column(conn, "scenario_state", "target_availability", "TEXT DEFAULT 'normal'")
+    _add_column(conn, "scenario_state", "active_complication", "TEXT")
+
+
+def m008_direct_chat_channel(conn):
+    """批次4 CMS-039：扩展 chat_messages 的频道 CHECK 以支持个人私聊 'direct'。
+
+    SQLite 无法直接 ALTER CHECK 约束，采用标准 12 步重建表；保留 m002 已加的
+    recipient_id / delivery_status 列与全部既有数据。幂等：仅当旧约束不含 direct。
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='chat_messages'"
+    ).fetchone()
+    existing_sql = row["sql"] if row else ""
+    if "'direct'" in existing_sql:
+        return
+    conn.executescript(
+        """
+        CREATE TABLE chat_messages_new (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      INTEGER REFERENCES sessions(id),
+            user_id         INTEGER REFERENCES users(id),
+            channel         TEXT NOT NULL CHECK(channel IN
+                                ('red','blue','global','teacher_private','direct')),
+            message         TEXT NOT NULL,
+            recipient_id    INTEGER,
+            delivery_status TEXT DEFAULT 'delivered',
+            ts              DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO chat_messages_new
+            (id, session_id, user_id, channel, message, recipient_id, delivery_status, ts)
+        SELECT id, session_id, user_id, channel, message, recipient_id,
+               delivery_status, ts FROM chat_messages;
+        DROP TABLE chat_messages;
+        ALTER TABLE chat_messages_new RENAME TO chat_messages;
+        """
+    )
+    # CMS-040 倒计时预警阈值（秒），到达该剩余时间发一次全局预警
+    conn.execute(
+        "INSERT OR IGNORE INTO app_config (key, value, value_type, is_secret) "
+        "VALUES ('countdown_warning_seconds','60','int',0)"
+    )
+
+
+# 注册表：版本号必须唯一且递增
+_STEPS = [
+    (1, "foundation_tables", m001_foundation_tables),
+    (2, "audit_and_column_extensions", m002_audit_and_column_extensions),
+    (3, "default_config", m003_default_config),
+    (4, "default_score_rules", m004_default_score_rules),
+    (5, "user_session_credentialing", m005_user_session_credentialing),
+    (6, "session_patch_override", m006_session_patch_override),
+    (7, "target_availability", m007_target_availability),
+    (8, "direct_chat_channel", m008_direct_chat_channel),
+]
+
+
+def applied_versions(conn):
+    if not _table_exists(conn, "schema_migrations"):
+        return set()
+    rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
+    return {r["version"] for r in rows}
+
+
+def run_all(conn):
+    """按顺序执行所有未应用的迁移；每步独立记录版本。"""
+    for version, name, step in sorted(_STEPS, key=lambda t: t[0]):
+        if not _table_exists(conn, "schema_migrations"):
+            # m001 会创建该表，因此首个版本无法预先登记，先执行再登记
+            step(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES (?,?)",
+                (version, name),
+            )
+            continue
+        if version in applied_versions(conn):
+            continue
+        step(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (?,?)",
+            (version, name),
+        )
+    conn.commit()
+
+
+def current_version(conn):
+    if not _table_exists(conn, "schema_migrations"):
+        return 0
+    row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+    return row["v"] or 0

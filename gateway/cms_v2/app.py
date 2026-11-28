@@ -24,18 +24,25 @@ import secrets
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 
 from flask import (
-    Flask, jsonify, redirect, render_template, request, send_file, session, url_for,
+    Flask, Response, jsonify, redirect, render_template, request, send_file,
+    session, url_for,
 )
 from flask_bcrypt import check_password_hash
-from flask_socketio import SocketIO, join_room
+from flask_socketio import SocketIO, join_room, leave_room
 
 import database as db
 import gateway_client as gw
 import placement_service as placements
+import session_state as sm
+import reporting
+import scoring_service
+import five_stage
+import system_service
 
 # ─── App setup ───────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).resolve().parent
@@ -91,6 +98,11 @@ _presence = {}        # session_id -> {user_id: open socket count}
 _socket_index = {}    # socket sid -> (session_id, user_id)
 _presence_lock = threading.Lock()
 
+# CMS-012：continue 规则到期后只预警一次，避免每秒刷屏
+_overdue_warned = set()
+# CMS-040：倒计时预警每会话只发一次（到达配置阈值时）
+_countdown_warned = set()
+
 
 def rt(session_id):
     with _runtime_lock:
@@ -113,12 +125,44 @@ def current_user():
     }
 
 
+def _session_expired(row):
+    """CMS-001 显式会话到期：绝对有效期 + 空闲超时，均可在 app_config 配置。"""
+    now = time.time()
+    lifetime = db.get_config("session_lifetime_minutes", 480) * 60
+    idle = db.get_config("idle_timeout_minutes", 60) * 60
+    login_at = session.get("login_at", now)
+    last_seen = session.get("last_seen", now)
+    return (now - login_at > lifetime) or (now - last_seen > idle)
+
+
+def validate_session():
+    """服务端会话校验：存在性、停用状态、改密令牌、显式过期。
+
+    失效时清除会话并返回 False；通过则刷新 last_seen 滑动窗口。
+    """
+    if "user_id" not in session:
+        return False
+    row = db.get_user(session["user_id"])
+    if not row or row["is_disabled"]:
+        session.clear()
+        return False
+    # CMS-004：改密轮换 token 后，旧会话的 token 不匹配即失效
+    if row["session_token"] and session.get("token") != row["session_token"]:
+        session.clear()
+        return False
+    if _session_expired(row):
+        session.clear()
+        return False
+    session["last_seen"] = time.time()
+    return True
+
+
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if "user_id" not in session:
+        if not validate_session():
             if request.path.startswith("/api/"):
-                return jsonify(ok=False, error="not logged in"), 401
+                return jsonify(ok=False, error="session expired or invalid"), 401
             return redirect(url_for("login"))
         return fn(*args, **kwargs)
     return wrapper
@@ -128,11 +172,19 @@ def role_required(*roles):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            if "user_id" not in session:
+            if not validate_session():
                 if request.path.startswith("/api/"):
-                    return jsonify(ok=False, error="not logged in"), 401
+                    return jsonify(ok=False, error="session expired or invalid"), 401
                 return redirect(url_for("login"))
             if session["role"] not in roles:
+                # CMS-002 越权尝试留痕（result=denied）
+                db.write_audit(
+                    session.get("user_id"), session.get("username"),
+                    "cross_role_denied", "route", None,
+                    {"path": request.path, "required_roles": list(roles),
+                     "actual_role": session.get("role")},
+                    ip=request.remote_addr, result="denied",
+                )
                 if request.path.startswith("/api/"):
                     return jsonify(ok=False, error="forbidden"), 403
                 return redirect(url_for("home"))
@@ -180,6 +232,12 @@ def emit_presence(session_id):
     emit_event(session_id, "presence_update", {"online": online})
 
 
+def online_user_ids(session_id):
+    """当前在该会话持有 socket 连接的用户 id（CMS-027 在线/掉线判定）。"""
+    with _presence_lock:
+        return sorted(_presence.get(session_id, {}).keys())
+
+
 def emit_stats(session_id):
     emit_event(session_id, "stats_update", {
         "hints": db.count_events(session_id, "hint"),
@@ -216,21 +274,57 @@ def login():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         row = db.get_user_by_username(username)
-        if row and check_password_hash(row["password_hash"], password):
+        if row and row["is_disabled"]:
+            # CMS-003 停用账号不得登录
+            error = "This account has been disabled"
+            db.write_audit(row["id"], username, "login_disabled_denied", "user", row["id"],
+                           ip=request.remote_addr, result="denied")
+        elif row and check_password_hash(row["password_hash"], password):
+            # 确保账号有会话令牌（兼容迁移前的旧账号首次登录）
+            token = row["session_token"] or secrets.token_hex(32)
+            if not row["session_token"]:
+                db.execute("UPDATE users SET session_token=? WHERE id=?", (token, row["id"]))
             session.clear()
             session["user_id"] = row["id"]
             session["username"] = row["username"]
             session["role"] = row["role"]
             session["display_name"] = row["display_name"] or row["username"]
+            session["token"] = token
+            session["login_at"] = time.time()
+            session["last_seen"] = time.time()
+            db.write_audit(row["id"], row["username"], "login", "user", row["id"],
+                           ip=request.remote_addr)
             return redirect(url_for(ROLE_HOME[row["role"]]))
-        error = "Invalid username or password"
+        else:
+            error = "Invalid username or password"
+            if row:
+                db.write_audit(row["id"], username, "login_bad_password", "user", row["id"],
+                               ip=request.remote_addr, result="denied")
     return render_template("login.html", error=error)
 
 
 @app.route("/logout")
 def logout():
+    if "user_id" in session:
+        db.write_audit(session["user_id"], session.get("username"), "logout", "user",
+                       session["user_id"], ip=request.remote_addr)
     session.clear()
     return redirect(url_for("login"))
+
+
+def _direct_recipients(session_id, user):
+    """私聊可选收件人：学生仅可选实际参与其私聊的教职工。"""
+    users = db.list_users()
+    if user["role"] in STAFF_ROLES:
+        member_ids = {p["user_id"] for p in db.list_participants(session_id)}
+        recipients = [u for u in users if u["id"] != user["id"] and
+                      (u["role"] in STAFF_ROLES or u["id"] in member_ids)]
+    else:
+        peer_ids = set(db.list_direct_conversations(session_id, user["id"]))
+        recipients = [u for u in users if u["id"] in peer_ids and
+                      u["id"] != user["id"] and u["role"] in STAFF_ROLES]
+    return [{"id": u["id"], "name": u["display_name"] or u["username"],
+             "role": u["role"]} for u in recipients if not u["is_disabled"]]
 
 
 def _dashboard_boot(sess, user, team=None):
@@ -263,6 +357,7 @@ def _dashboard_boot(sess, user, team=None):
              "role": c["role"], "message": c["message"], "ts": c["ts"]}
             for c in chat
         ],
+        "directRecipients": _direct_recipients(sess["id"], user),
     }
 
 
@@ -297,6 +392,7 @@ def teacher_sessions():
         "teacher/session.html",
         sessions=sessions, selected=selected,
         participants=participants, students=students,
+        templates=db.list_session_templates(),
     )
 
 
@@ -306,6 +402,7 @@ def teacher_users():
     return render_template(
         "teacher/users.html",
         users=db.list_users(),
+        db_roles=db.ROLES,
         creatable_roles=(
             db.ROLES if session["role"] == "dreemar_admin"
             else ("red_team", "blue_team", "rogue_admin")
@@ -321,6 +418,37 @@ def admin_dashboard():
         users=db.list_users(),
         sessions=db.list_sessions(),
         creatable_roles=db.ROLES,
+    )
+
+
+@app.route("/admin/operations")
+@role_required("dreemar_admin")
+def admin_operations():
+    """CMS-061~064/068：备份、配置、诊断、审计与 ARI 占位操作台。"""
+    return render_template(
+        "admin/operations.html",
+        backups=system_service.BACKUP_DIR.glob("cms_backup_*.db")
+        if system_service.BACKUP_DIR.exists() else [],
+        config=db.list_config(include_secrets=False),
+        diagnostics=system_service.diagnostics(),
+        ari_contract=_ari_placeholder.describe_contract(),
+    )
+
+
+@app.route("/teacher/operations")
+@role_required("teacher", "dreemar_admin")
+def teacher_operations():
+    """教师监督、公告、计分规则与定时指令的统一入口。"""
+    session_id = request.args.get("session_id", type=int)
+    sess = db.get_session(session_id) if session_id else db.latest_open_session()
+    return render_template(
+        "teacher/operations.html",
+        sess=sess, sessions=db.list_sessions(),
+        rules=db.list_score_rules(),
+        fields=db.list_bulletin_fields(),
+        instructions=db.list_scheduled_instructions(sess["id"]) if sess else [],
+        can_edit_rules=session["role"] == "dreemar_admin",
+        five_stage_enabled=bool(db.get_config("five_stage_timer_enabled", 0)),
     )
 
 
@@ -476,6 +604,7 @@ def red_dashboard():
         "red_team/dashboard.html",
         sess=sess, boot=_dashboard_boot(sess, user, team),
         tools=allowed_tools(RED_TOOL_BUTTONS, sess) if sess else [],
+        briefing=db.get_briefing(sess["id"], "red") if sess else None,
     )
 
 
@@ -489,6 +618,7 @@ def blue_dashboard():
         "blue_team/dashboard.html",
         sess=sess, boot=_dashboard_boot(sess, user, team),
         tools=allowed_tools(BLUE_TOOL_BUTTONS, sess) if sess else [],
+        briefing=db.get_briefing(sess["id"], "blue") if sess else None,
     )
 
 
@@ -630,6 +760,113 @@ def report(session_id):
     )
 
 
+# ─── CMS-046 计分规则管理 + 确定性复算 ──────────────────────────────
+@app.route("/api/score_rules", methods=["GET"])
+@role_required("dreemar_admin", "teacher")
+def api_list_score_rules():
+    return jsonify(ok=True, rules=[dict(r) for r in db.list_score_rules()])
+
+
+@app.route("/api/score_rules/<int:rule_id>", methods=["POST"])
+@role_required("dreemar_admin")
+def api_update_score_rule(rule_id):
+    data = request.get_json(silent=True) or {}
+    before = [r for r in db.list_score_rules() if r["id"] == rule_id]
+    if not before:
+        return jsonify(ok=False, error="rule not found"), 404
+    db.update_score_rule(rule_id, delta=data.get("delta"),
+                         enabled=data.get("enabled"),
+                         cooldown_sec=data.get("cooldown_sec"))
+    db.write_audit(session["user_id"], session["username"], "score_rule_update",
+                   "score_rule", rule_id,
+                   {"before": before[0]["delta"], "after": data.get("delta")},
+                   ip=request.remote_addr)
+    return jsonify(ok=True)
+
+
+@app.route("/api/sessions/<int:session_id>/recompute_scores")
+@role_required("dreemar_admin", "teacher")
+def api_recompute_scores(session_id):
+    """CMS-046 确定性复算：给定事件序列，结果确定（不依赖时间/随机）。"""
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    result = scoring_service.audit_score_consistency(
+        session_id, RED_ATTACKS, BLUE_DEFENCES)
+    return jsonify(ok=True, **result)
+
+
+# ─── CMS-056/057/058/059 报告导出（CSV + 打印 HTML，气隙无 reportlab）──
+def _report_access_guard(session_id):
+    if not db.get_session(session_id):
+        return "notfound"
+    if session["role"] not in STAFF_ROLES and not db.get_participant(
+            session_id, session["user_id"]):
+        return "forbidden"
+    return None
+
+
+@app.route("/report/<int:session_id>/export.csv")
+@login_required
+def report_export_csv(session_id):
+    guard = _report_access_guard(session_id)
+    if guard == "notfound":
+        return jsonify(ok=False, error="session not found"), 404
+    if guard == "forbidden":
+        return jsonify(ok=False, error="forbidden"), 403
+    csv_text = reporting.report_to_csv(session_id)
+    db.write_audit(session["user_id"], session["username"], "report_export_csv",
+                   "session", session_id, ip=request.remote_addr)
+    return Response(csv_text, mimetype="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f"attachment; filename=report_{session_id}.csv"})
+
+
+@app.route("/report/<int:session_id>/export.html")
+@login_required
+def report_export_html(session_id):
+    guard = _report_access_guard(session_id)
+    if guard == "notfound":
+        return jsonify(ok=False, error="session not found"), 404
+    if guard == "forbidden":
+        return jsonify(ok=False, error="forbidden"), 403
+    html = reporting.report_to_html(session_id)
+    db.write_audit(session["user_id"], session["username"], "report_export_print",
+                   "session", session_id, ip=request.remote_addr)
+    return Response(html, mimetype="text/html; charset=utf-8")
+
+
+@app.route("/api/sessions/<int:session_id>/report_data")
+@login_required
+def api_report_data(session_id):
+    guard = _report_access_guard(session_id)
+    if guard == "notfound":
+        return jsonify(ok=False, error="session not found"), 404
+    if guard == "forbidden":
+        return jsonify(ok=False, error="forbidden"), 403
+    return jsonify(ok=True, report=reporting.to_jsonable(reporting.build_report(session_id)))
+
+
+# ─── CMS-055 可选五段计时（默认关闭，不覆盖蓝方有效清除）────────────
+@app.route("/api/sessions/<int:session_id>/five_stage", methods=["GET", "POST"])
+@role_required("teacher", "dreemar_admin")
+def api_five_stage(session_id):
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    user = current_user()
+    if request.method == "POST":
+        enabled = 1 if (request.get_json(silent=True) or {}).get("enabled") else 0
+        db.set_config("five_stage_timer_enabled", str(enabled), updated_by=user["id"])
+        db.write_audit(user["id"], user["username"], "five_stage_toggle",
+                       "config", None, {"enabled": enabled}, ip=request.remote_addr)
+    enabled = bool(db.get_config("five_stage_timer_enabled", 0))
+    state = db.get_state(session_id)
+    planned = (sess["time_limit_minutes"] or 0) * 60
+    elapsed = db.session_age_seconds(session_id) or 0
+    stage = five_stage.effective_stage(sess, state, elapsed, planned) if enabled else None
+    return jsonify(ok=True, enabled=enabled, stage=stage,
+                   elapsed_seconds=elapsed, planned_seconds=planned)
+
+
 # ─── API: users ──────────────────────────────────────────────────────
 @app.route("/api/users", methods=["POST"])
 @role_required("teacher", "dreemar_admin")
@@ -652,6 +889,8 @@ def api_create_user():
         return jsonify(ok=False, error="username already taken")
 
     user_id = db.create_user(username, password, role, display_name)
+    db.write_audit(session["user_id"], session["username"], "user_create", "user", user_id,
+                   {"username": username, "role": role}, ip=request.remote_addr)
     return jsonify(ok=True, user_id=user_id)
 
 
@@ -668,7 +907,9 @@ def api_reset_password(user_id):
     password = data.get("password") or ""
     if len(password) < 4:
         return jsonify(ok=False, error="password must be at least 4 characters")
-    db.set_password(user_id, password)
+    db.set_password(user_id, password)  # 轮换 token，旧会话失效（CMS-004）
+    db.write_audit(session["user_id"], session["username"], "password_reset", "user", user_id,
+                   {"target": target["username"]}, ip=request.remote_addr)
     return jsonify(ok=True)
 
 
@@ -683,7 +924,13 @@ def api_change_own_password():
         return jsonify(ok=False, error="current password is incorrect")
     if len(new) < 4:
         return jsonify(ok=False, error="new password must be at least 4 characters")
-    db.set_password(session["user_id"], new)
+    db.set_password(session["user_id"], new)  # 旧凭证失效
+    db.write_audit(session["user_id"], session["username"], "self_password_change", "user",
+                   session["user_id"], ip=request.remote_addr)
+    # 用新令牌刷新当前会话，避免本人被立即登出
+    fresh = db.get_user(session["user_id"])
+    session["token"] = fresh["session_token"]
+    session["last_seen"] = time.time()
     return jsonify(ok=True)
 
 
@@ -691,6 +938,89 @@ def api_change_own_password():
 @login_required
 def account():
     return render_template("account.html")
+
+
+@app.route("/api/users/<int:user_id>/disable", methods=["POST"])
+@role_required("dreemar_admin", "teacher")
+def api_set_user_disabled(user_id):
+    """CMS-003 停用/启用账号。停用后该账号无法登录、既有会话失效。"""
+    target = db.get_user(user_id)
+    if not target:
+        return jsonify(ok=False, error="user not found")
+    if target["username"] == "ari":
+        return jsonify(ok=False, error="ARI is a system account")
+    if target["role"] == "dreemar_admin" and session["role"] != "dreemar_admin":
+        return jsonify(ok=False, error="only a Dreemar Admin can disable admin accounts")
+    data = request.get_json(silent=True) or {}
+    disabled = bool(data.get("disabled", True))
+    db.set_user_disabled(user_id, disabled)
+    db.write_audit(session["user_id"], session["username"],
+                   "user_disable" if disabled else "user_enable", "user", user_id,
+                   {"target": target["username"]}, ip=request.remote_addr)
+    return jsonify(ok=True, is_disabled=disabled)
+
+
+@app.route("/api/users/<int:user_id>/profile", methods=["POST"])
+@role_required("dreemar_admin", "teacher")
+def api_edit_user_profile(user_id):
+    """CMS-003 编辑账号资料（显示名）。"""
+    target = db.get_user(user_id)
+    if not target:
+        return jsonify(ok=False, error="user not found")
+    data = request.get_json(silent=True) or {}
+    display_name = (data.get("display_name") or "").strip()
+    db.update_user_profile(user_id, display_name or None)
+    db.write_audit(session["user_id"], session["username"], "user_profile_update", "user",
+                   user_id, {"target": target["username"]}, ip=request.remote_addr)
+    return jsonify(ok=True)
+
+
+@app.route("/api/users/<int:user_id>/role", methods=["POST"])
+@role_required("dreemar_admin")
+def api_change_user_role(user_id):
+    """CMS-003 权限（角色）变更，仅 Dreemar Admin 可执行。"""
+    target = db.get_user(user_id)
+    if not target:
+        return jsonify(ok=False, error="user not found")
+    if target["username"] == "ari":
+        return jsonify(ok=False, error="ARI is a system account")
+    data = request.get_json(silent=True) or {}
+    role = data.get("role") or ""
+    if role not in db.ROLES:
+        return jsonify(ok=False, error="invalid role")
+    old_role = target["role"]
+    db.update_user_role(user_id, role)
+    db.write_audit(session["user_id"], session["username"], "user_role_change", "user", user_id,
+                   {"target": target["username"], "from": old_role, "to": role},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, role=role)
+
+
+@app.route("/api/admin/retention", methods=["POST"])
+@role_required("dreemar_admin")
+def api_retention_cleanup():
+    """CMS-005 按保留策略删除训练记录（账号与审计保留），全程留痕。"""
+    data = request.get_json(silent=True) or {}
+    if "retention_days" in data:
+        days = int(data["retention_days"])
+        if days < 1:
+            return jsonify(ok=False, error="retention_days must be >= 1")
+        db.set_config("retention_days", days, updated_by=session["user_id"])
+        db.write_audit(session["user_id"], session["username"], "retention_policy_change",
+                       "config", None, {"retention_days": days}, ip=request.remote_addr)
+    session_id = data.get("session_id")
+    if session_id is not None:
+        affected = db.delete_training_records(session_id=int(session_id),
+                                              actor_id=session["user_id"])
+    else:
+        affected = db.delete_training_records(
+            older_than_days=db.get_config("retention_days", 180),
+            actor_id=session["user_id"])
+    db.write_audit(session["user_id"], session["username"], "training_records_delete",
+                   "training", None, {"affected_sessions": affected},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, affected_sessions=affected,
+                   retention_days=db.get_config("retention_days", 180))
 
 
 @app.route("/api/users/<int:user_id>/delete", methods=["POST"])
@@ -705,8 +1035,119 @@ def api_delete_user(user_id):
         return jsonify(ok=False, error="you cannot delete your own account")
     if target["role"] == "dreemar_admin" and session["role"] != "dreemar_admin":
         return jsonify(ok=False, error="only a Dreemar Admin can delete admin accounts")
+    db.write_audit(session["user_id"], session["username"], "user_delete", "user", user_id,
+                   {"target": target["username"], "role": target["role"]},
+                   ip=request.remote_addr)
     db.delete_user(user_id)
     return jsonify(ok=True)
+
+
+# ─── CMS-061 备份 / 恢复（仅管理员）─────────────────────────────────
+@app.route("/api/admin/backup", methods=["POST"])
+@role_required("dreemar_admin")
+def api_admin_backup():
+    dest = system_service.backup_database()
+    db.write_audit(session["user_id"], session["username"], "backup_create",
+                   "database", None, {"file": str(dest)}, ip=request.remote_addr)
+    return jsonify(ok=True, file=str(dest), filename=dest.name)
+
+
+@app.route("/api/admin/backups", methods=["GET"])
+@role_required("dreemar_admin")
+def api_admin_list_backups():
+    d = system_service.BACKUP_DIR
+    files = sorted([f.name for f in d.glob("cms_backup_*.db")]) if d.exists() else []
+    return jsonify(ok=True, backups=files)
+
+
+@app.route("/api/admin/restore", methods=["POST"])
+@role_required("dreemar_admin")
+def api_admin_restore():
+    data = request.get_json(silent=True) or {}
+    name = (data.get("filename") or "").strip()
+    # 防路径穿越：仅允许 backups 目录内的 .db 文件名
+    if not name or "/" in name or "\\" in name or ".." in name or not name.endswith(".db"):
+        return jsonify(ok=False, error="invalid backup filename"), 400
+    path = system_service.BACKUP_DIR / name
+    if not path.exists():
+        return jsonify(ok=False, error="backup not found"), 404
+    ok, msg = system_service.restore_database(path, actor_id=session["user_id"])
+    if not ok:
+        return jsonify(ok=False, error=msg), 400
+    return jsonify(ok=True, message=msg)
+
+
+# ─── CMS-062 不可篡改审计：校验链 + 授权导出 ─────────────────────────
+@app.route("/api/admin/audit/verify", methods=["GET"])
+@role_required("dreemar_admin")
+def api_admin_audit_verify():
+    ok, broken = db.verify_audit_chain()
+    return jsonify(ok=True, chain_valid=ok, broken_id=broken)
+
+
+@app.route("/api/admin/audit/export", methods=["GET"])
+@role_required("dreemar_admin")
+def api_admin_audit_export():
+    import csv as _csv
+    import io as _io
+    rows = db.export_audit()
+    buf = _io.StringIO()
+    if rows:
+        w = _csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    db.write_audit(session["user_id"], session["username"], "audit_export",
+                   "audit_log", None, {"rows": len(rows)}, ip=request.remote_addr)
+    return Response("﻿" + buf.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=audit_log.csv"})
+
+
+# ─── CMS-063 统一服务配置管理（密项脱敏，写审计）─────────────────────
+@app.route("/api/admin/config", methods=["GET", "POST"])
+@role_required("dreemar_admin")
+def api_admin_config():
+    if request.method == "GET":
+        return jsonify(ok=True, config=db.list_config(include_secrets=False))
+    data = request.get_json(silent=True) or {}
+    key = (data.get("key") or "").strip()
+    if not key:
+        return jsonify(ok=False, error="config key is required"), 400
+    value = data.get("value")
+    is_secret = bool(data.get("is_secret"))
+    # 密钥永不回显明文：仅写，读取走 list_config(脱敏)
+    db.set_config(key, value, updated_by=session["user_id"], is_secret=is_secret)
+    db.write_audit(session["user_id"], session["username"], "config_update",
+                   "config", None,
+                   {"key": key, "is_secret": is_secret,
+                    "value": ("********" if is_secret else value)},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, key=key)
+
+
+# ─── CMS-064 Web 诊断视图（脱敏）────────────────────────────────────
+@app.route("/api/admin/diagnostics", methods=["GET"])
+@role_required("dreemar_admin")
+def api_admin_diagnostics():
+    return jsonify(ok=True, diagnostics=system_service.diagnostics())
+
+
+# ─── CMS-068 ARI 未来接口占位（无 live ARI）─────────────────────────
+_ari_placeholder = system_service.AriAdapterPlaceholder()
+
+
+@app.route("/api/admin/ari/contract", methods=["GET"])
+@role_required("dreemar_admin", "teacher")
+def api_ari_contract():
+    return jsonify(ok=True, mode=_ari_placeholder.MODE,
+                   contract=_ari_placeholder.describe_contract())
+
+
+@app.route("/api/admin/ari/suggest", methods=["POST"])
+@role_required("dreemar_admin")
+def api_ari_suggest():
+    data = request.get_json(silent=True) or {}
+    result = _ari_placeholder.suggest(data.get("session_id"), data.get("context"))
+    return jsonify(ok=True, result=result)
 
 
 # ─── API: sessions ───────────────────────────────────────────────────
@@ -732,26 +1173,36 @@ def api_create_session():
         if not 1 <= time_limit <= 600:
             return jsonify(ok=False, error="time limit must be between 1 and 600 minutes")
 
-    try:
-        max_targets = int(data.get("max_simultaneous_targets", 3))
-        tools = int(data.get("tools_per_team", 11))
-        security = int(data.get("security_strength", 2))
-        recovery = int(data.get("recovery_speed", 2))
-        ari_level = int(data.get("ari_level", 1))
-    except (TypeError, ValueError):
-        return jsonify(ok=False, error="scenario parameters must be numbers")
-    if not 0 <= ari_level <= 2:
-        return jsonify(ok=False, error="ARI level must be 0 (off), 1 (advise) or 2 (assist)")
-    if not 1 <= max_targets <= 3:
-        return jsonify(ok=False, error="max simultaneous targets must be 1-3")
-    if not 3 <= tools <= 11:
-        return jsonify(ok=False, error="tools per team must be 3-11")
-    if not (1 <= security <= 3 and 1 <= recovery <= 3):
-        return jsonify(ok=False, error="security strength and recovery speed must be 1-3")
+    # CMS-011 难度 profile：未显式提供的数值参数按难度默认值填充
+    profile = sm.get_difficulty_profile(difficulty)
+
+    def _num(key, default, lo, hi, label):
+        raw = data.get(key)
+        if raw in (None, ""):
+            return default, None
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            return None, f"{label} must be a number"
+        if not lo <= v <= hi:
+            return None, f"{label} must be {lo}-{hi}"
+        return v, None
+
+    max_targets, err = _num("max_simultaneous_targets",
+                            profile["max_simultaneous_targets"], 1, 3, "max targets")
+    if err: return jsonify(ok=False, error=err)
+    tools, err = _num("tools_per_team", profile["tools_per_team"], 3, 11, "tools")
+    if err: return jsonify(ok=False, error=err)
+    security, err = _num("security_strength", profile["security_strength"], 1, 3, "security")
+    if err: return jsonify(ok=False, error=err)
+    recovery, err = _num("recovery_speed", profile["recovery_speed"], 1, 3, "recovery")
+    if err: return jsonify(ok=False, error=err)
+    ari_level, err = _num("ari_level", 1, 0, 2, "ARI level")
+    if err: return jsonify(ok=False, error=err)
 
     hint_budget = data.get("hint_budget")
     if hint_budget in (None, ""):
-        hint_budget = None
+        hint_budget = profile["hint_budget"]  # 难度默认提示预算
     else:
         try:
             hint_budget = int(hint_budget)
@@ -760,9 +1211,121 @@ def api_create_session():
         if not 1 <= hint_budget <= 50:
             return jsonify(ok=False, error="hint budget must be 1-50 (or blank for unlimited)")
 
-    session_id = db.create_session(name, session["user_id"], difficulty, time_limit,
-                                   max_targets, tools, security, recovery, hint_budget)
+    # CMS-007/012/014 扩展字段校验
+    try:
+        ext = sm.validate_session_extensions(
+            class_identifier=data.get("class_identifier"),
+            scenario_type=data.get("scenario_type"),
+            planned_red=data.get("planned_red"),
+            planned_blue=data.get("planned_blue"),
+            expiry_rule=data.get("expiry_rule", "end"),
+            attack_frequency=data.get("attack_frequency"),
+            attack_strength=data.get("attack_strength"),
+            complication_trigger=data.get("complication_trigger"),
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc))
+
+    session_id = db.create_session(
+        name, session["user_id"], difficulty, time_limit,
+        max_targets, tools, security, recovery, hint_budget,
+        class_identifier=ext.get("class_identifier"),
+        scenario_type=ext.get("scenario_type"),
+        planned_red=ext.get("planned_red"),
+        planned_blue=ext.get("planned_blue"),
+        expiry_rule=ext.get("expiry_rule", "end"),
+        attack_frequency=ext.get("attack_frequency"),
+        attack_strength=ext.get("attack_strength"),
+        complication_trigger=ext.get("complication_trigger"),
+    )
     db.update_session_params(session_id, ari_level=ari_level)
+    db.write_audit(session["user_id"], session["username"], "session_create", "session",
+                   session_id, {"name": name, "difficulty": difficulty, **ext},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, session_id=session_id)
+
+
+# ─── Session templates (CMS-015) ────────────────────────────────────
+@app.route("/api/templates", methods=["GET", "POST"])
+@role_required("teacher", "dreemar_admin")
+def api_templates():
+    """会话模板：保存/列出配置快照（不含任何学生身份信息）。"""
+    if request.method == "GET":
+        return jsonify(ok=True, templates=[dict(t) for t in db.list_session_templates()])
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify(ok=False, error="template name is required")
+    # 仅快照会话配置白名单字段，显式排除参与者/学生身份
+    payload = {k: data.get(k) for k in db.TEMPLATE_PARAM_KEYS if k in data}
+    payload.setdefault("difficulty", data.get("difficulty", "medium"))
+    template_id = db.create_session_template(name, payload, session["user_id"])
+    db.write_audit(session["user_id"], session["username"], "template_create",
+                   "session_template", template_id, {"name": name},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, template_id=template_id)
+
+
+@app.route("/api/templates/<int:template_id>", methods=["DELETE"])
+@role_required("teacher", "dreemar_admin")
+def api_delete_template(template_id):
+    tpl = db.get_session_template(template_id)
+    if not tpl:
+        return jsonify(ok=False, error="template not found"), 404
+    db.delete_session_template(template_id)
+    db.write_audit(session["user_id"], session["username"], "template_delete",
+                   "session_template", template_id, {"name": tpl["name"]},
+                   ip=request.remote_addr)
+    return jsonify(ok=True)
+
+
+@app.route("/api/templates/<int:template_id>/instantiate", methods=["POST"])
+@role_required("teacher", "dreemar_admin")
+def api_instantiate_template(template_id):
+    """从模板新建会话：生成全新会话身份，不复制任何参与者（CMS-015）。"""
+    tpl = db.get_session_template(template_id)
+    if not tpl:
+        return jsonify(ok=False, error="template not found"), 404
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip() or f"{tpl['name']} copy"
+    payload = json.loads(tpl["payload"])
+    try:
+        ext = sm.validate_session_extensions(
+            class_identifier=payload.get("class_identifier"),
+            scenario_type=payload.get("scenario_type"),
+            planned_red=payload.get("planned_red"),
+            planned_blue=payload.get("planned_blue"),
+            expiry_rule=payload.get("expiry_rule", "end"),
+            attack_frequency=payload.get("attack_frequency"),
+            attack_strength=payload.get("attack_strength"),
+            complication_trigger=payload.get("complication_trigger"),
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc))
+    session_id = db.create_session(
+        name, session["user_id"],
+        difficulty=payload.get("difficulty", "medium"),
+        time_limit_minutes=payload.get("time_limit_minutes"),
+        max_simultaneous_targets=payload.get("max_simultaneous_targets", 3),
+        tools_per_team=payload.get("tools_per_team", 11),
+        security_strength=payload.get("security_strength", 2),
+        recovery_speed=payload.get("recovery_speed", 2),
+        hint_budget=payload.get("hint_budget"),
+        class_identifier=ext.get("class_identifier"),
+        scenario_type=ext.get("scenario_type"),
+        planned_red=ext.get("planned_red"), planned_blue=ext.get("planned_blue"),
+        expiry_rule=ext.get("expiry_rule", "end"),
+        attack_frequency=ext.get("attack_frequency"),
+        attack_strength=ext.get("attack_strength"),
+        complication_trigger=ext.get("complication_trigger"),
+    )
+    if payload.get("ari_level") is not None:
+        db.update_session_params(session_id, ari_level=payload["ari_level"])
+    # 新会话无任何参与者，确认参与者表为空
+    assert not db.list_participants(session_id)
+    db.write_audit(session["user_id"], session["username"], "template_instantiate",
+                   "session", session_id, {"from_template": template_id},
+                   ip=request.remote_addr)
     return jsonify(ok=True, session_id=session_id)
 
 
@@ -774,6 +1337,15 @@ def end_session(session_id, user=None):
     winner = "red_win" if state["red_score"] >= 100 else "blue_win"
     db.log_event(session_id, user["id"] if user else None, "clear", "session_ended",
                  json.dumps({"winner": winner, "by": "trainer" if user else "timer"}))
+    # CMS-048 双方结果公告补全：蓝方守住（红未破百）也发全局胜态公告
+    if winner == "blue_win":
+        text = ("DEFENCE HELD — the city survived the exercise. "
+                "BLUE TEAM has won (red breach contained before 100).")
+        gw.trigger_announcement(text, "LOW")
+        emit_event(session_id, "announcement", {
+            "text": text, "severity": "LOW", "user": "SYSTEM",
+            "ts": time.strftime("%H:%M:%S")})
+        emit_feed(session_id, "BLUE TEAM held the line — breach contained", "defence")
     emit_feed(session_id,
               "Session ended by trainer" if user else "TIME EXPIRED — session ended",
               "system", user)
@@ -791,20 +1363,31 @@ def api_session_status(session_id):
     status = data.get("status")
     sess = db.get_session(session_id)
     if not sess:
-        return jsonify(ok=False, error="session not found")
-    if status not in ("active", "paused", "ended"):
-        return jsonify(ok=False, error="invalid status")
+        return jsonify(ok=False, error="session not found"), 404
+    if status not in ("waiting", "active", "paused", "ended"):
+        return jsonify(ok=False, error="invalid status"), 400
 
     user = current_user()
+    current = sess["status"]
+
+    # 严格状态机校验（CMS-009/010）：非法转移 -> 409 + denied 审计
+    try:
+        sm.assert_transition(current, status)
+    except sm.IllegalTransition as exc:
+        db.write_audit(user["id"], user["username"], "session_transition_denied",
+                       "session", session_id,
+                       {"from": current, "to": status, "reason": exc.reason},
+                       ip=request.remote_addr, result="denied")
+        return jsonify(ok=False, error="illegal state transition",
+                       detail=exc.reason, current_status=current), 409
 
     if status == "ended":
         end_session(session_id, user)
-        return jsonify(ok=True)
+        return jsonify(ok=True, status="ended")
 
     db.set_session_status(session_id, status)
 
-    # First activation of a timed session arms the countdown; pause/resume
-    # keeps whatever is left (the ticker only counts down while active).
+    # 首次激活计时会话时武装倒计时；暂停/恢复保留剩余（ticker 仅在 active 倒数）
     if (status == "active" and sess["time_limit_minutes"]
             and sess["time_remaining_seconds"] is None):
         remaining = sess["time_limit_minutes"] * 60
@@ -812,9 +1395,383 @@ def api_session_status(session_id):
         emit_event(session_id, "timer_update", {"remaining_seconds": remaining})
 
     db.log_event(session_id, user["id"], "severity_change", f"session_{status}")
+    db.write_audit(user["id"], user["username"], "session_status_change", "session",
+                   session_id, {"from": current, "to": status}, ip=request.remote_addr)
     emit_feed(session_id, f"Session {status}", "system", user)
     emit_event(session_id, "session_status", {"status": status, "stage": status})
+    return jsonify(ok=True, status=status)
+
+
+@app.route("/api/sessions/<int:session_id>/reset", methods=["POST"])
+@role_required("teacher", "dreemar_admin")
+def api_session_reset(session_id):
+    """CMS-010 显式复位：清除运行态/计分/事件，回到 waiting，绝不自动触发。"""
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    user = current_user()
+    # 复位场景状态（10 点位/水电/分数/严重度归零），保留会话定义与参与者
+    db.reset_scenario_state(session_id)
+    db.set_session_status(session_id, "waiting")
+    db.execute("UPDATE sessions SET time_remaining_seconds = NULL, "
+               "started_at = NULL, ended_at = NULL WHERE id = ?", (session_id,))
+    with _runtime_lock:
+        _runtime.pop(session_id, None)
+    _overdue_warned.discard(session_id)
+    _countdown_warned.discard(session_id)
+    db.log_event(session_id, user["id"], "clear", "session_reset",
+                 json.dumps({"from_status": sess["status"]}))
+    db.write_audit(user["id"], user["username"], "session_reset", "session", session_id,
+                   {"from_status": sess["status"]}, ip=request.remote_addr)
+    emit_feed(session_id, "Session reset to waiting room", "system", user)
+    emit_event(session_id, "session_status", {"status": "waiting", "stage": "waiting"})
+    emit_scores(session_id)
+    return jsonify(ok=True, status="waiting")
+
+
+def _guard_lobby(session_id, action):
+    """CMS-009 等候室守卫：非 active 会话的玩法动作一律 409。返回错误响应或 None。"""
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    try:
+        sm.assert_lobby_guard(sess["status"], action)
+    except sm.IllegalTransition as exc:
+        user = current_user()
+        if user:
+            db.write_audit(user["id"], user["username"], "lobby_action_denied",
+                           "session", session_id, {"action": action,
+                           "status": sess["status"]}, ip=request.remote_addr,
+                           result="denied")
+        return jsonify(ok=False, error="session not active",
+                       detail=exc.reason, current_status=sess["status"]), 409
+    return None
+
+
+@app.route("/api/sessions/<int:session_id>/extend", methods=["POST"])
+@role_required("teacher", "dreemar_admin")
+def api_session_extend(session_id):
+    """CMS-012 对 freeze 规则下到期暂停的会话授予一次性宽限，恢复 active。"""
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    if (sess["expiry_rule"] or "end") != "freeze":
+        return jsonify(ok=False, error="grace extension only applies to freeze-rule sessions"), 400
+    if sess["status"] != "paused":
+        return jsonify(ok=False, error="session must be paused (expired) to extend"), 409
+    decision = sm.apply_expiry_rule(sess, grant_extension=True)
+    db.set_time_remaining(session_id, decision["remaining_seconds"])
+    db.set_session_status(session_id, "active")
+    user = current_user()
+    db.log_event(session_id, user["id"], "severity_change", "expiry_grace_extended",
+                 json.dumps({"seconds": decision["remaining_seconds"]}))
+    db.write_audit(user["id"], user["username"], "session_grace_extend", "session",
+                   session_id, {"seconds": decision["remaining_seconds"]},
+                   ip=request.remote_addr)
+    _overdue_warned.discard(session_id)
+    _countdown_warned.discard(session_id)
+    emit_event(session_id, "timer_update",
+               {"remaining_seconds": decision["remaining_seconds"]})
+    emit_event(session_id, "session_status", {"status": "active", "stage": "active"})
+    emit_feed(session_id, "Grace extension granted — session resumed", "system", user)
+    return jsonify(ok=True, remaining_seconds=decision["remaining_seconds"])
+
+
+@app.route("/api/sessions/<int:session_id>/lobby")
+@login_required
+def api_session_lobby(session_id):
+    """CMS-009 等候室轮询：返回会话状态、参与者名单与是否可进入玩法。"""
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    participants = []
+    for p in db.list_participants(session_id):
+        u = db.get_user(p["user_id"])
+        participants.append({
+            "user_id": p["user_id"], "team": p["team"],
+            "name": (u["display_name"] if u and u["display_name"]
+                     else (u["username"] if u else None)),
+        })
+    return jsonify(ok=True, status=sess["status"], can_play=sess["status"] == "active",
+                   participants=participants,
+                   class_identifier=sess["class_identifier"],
+                   scenario_type=sess["scenario_type"])
+
+
+# ─── 任务简报（CMS-016）────────────────────────────────────────────
+BRIEFING_FIELDS = ("objectives", "sectors", "phases", "constraints", "tools", "progress")
+
+
+@app.route("/api/sessions/<int:session_id>/briefing/<team>", methods=["GET", "POST"])
+@login_required
+def api_briefing(session_id, team):
+    """结构化任务简报：教师/Rogue 写，红/蓝队读自己队伍的简报。"""
+    if team not in ("red", "blue"):
+        return jsonify(ok=False, error="team must be red or blue"), 400
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+
+    if request.method == "GET":
+        # 学生只能读自己队伍；教职工可读全部
+        if session["role"] in ("red_team", "blue_team"):
+            part = db.get_participant(session_id, session["user_id"])
+            if not part or part["team"] != team:
+                return jsonify(ok=False, error="forbidden — not your team briefing"), 403
+        b = db.get_briefing(session_id, team)
+        return jsonify(ok=True, briefing=b)
+
+    # 写：仅教职工
+    if session["role"] not in ("teacher", "dreemar_admin", "rogue_admin"):
+        return jsonify(ok=False, error="forbidden"), 403
+    data = request.get_json(silent=True) or {}
+    payload = {k: data.get(k, []) for k in BRIEFING_FIELDS}
+    db.upsert_briefing(session_id, team, payload, updated_by=session["user_id"])
+    db.write_audit(session["user_id"], session["username"], "briefing_update",
+                   "session", session_id, {"team": team}, ip=request.remote_addr)
+    emit_event(session_id, "briefing_updated", {"team": team},
+               channel=team)
+    return jsonify(ok=True, briefing=db.get_briefing(session_id, team))
+
+
+# ─── 蓝队 10 点位基础设施视图（CMS-022）────────────────────────────
+@app.route("/api/sessions/<int:session_id>/infrastructure")
+@login_required
+def api_infrastructure(session_id):
+    """双场景 10 点位（W1–W5/P1–P5）健康总览；B 类阶段来源标注 mock。"""
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    sites = db.site_health_overview(session_id)
+    compromised = sum(1 for s in sites if s["status"] == "compromised")
+    under = sum(1 for s in sites if s["status"] == "under_attack")
+    state = db.get_state(session_id)
+    return jsonify(ok=True, sites=sites,
+                   summary={"total": len(sites), "compromised": compromised,
+                            "under_attack": under, "secure": len(sites) - compromised - under,
+                            "power_status": state["power_status"],
+                            "water_status": state["water_status"]},
+                   origin="mock")
+
+
+# ─── CMS-027 教师监督：逐人在线状态与最近活动（支持 10 人名单）────────
+@app.route("/api/sessions/<int:session_id>/oversight")
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_oversight(session_id):
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    online = online_user_ids(session_id)
+    roster = db.oversight_roster(session_id, online)
+    return jsonify(ok=True, roster=roster,
+                   online_count=len(online), total=len(roster))
+
+
+# ─── CMS-028 教师战斗总览：阶段/攻防/健康/威胁/防护/计时/提示/公告/分数 ──
+@app.route("/api/sessions/<int:session_id>/battle_overview")
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_battle_overview(session_id):
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    state = db.get_state(session_id)
+    sites = db.site_health_overview(session_id)
+    compromised = sum(1 for s in sites if s["status"] == "compromised")
+    under = sum(1 for s in sites if s["status"] == "under_attack")
+    r = rt(session_id)
+    return jsonify(ok=True, origin="mock", overview={
+        "session_id": session_id,
+        "status": sess["status"],
+        "stage": sess["status"],
+        "difficulty": sess["difficulty"],
+        "time_remaining_seconds": sess["time_remaining_seconds"],
+        "red_score": state["red_score"],
+        "blue_score": state["blue_score"],
+        "severity": state["severity"],
+        "active_attack": state["active_attack"],
+        "active_complication": state["target_availability"],
+        "power_status": state["power_status"],
+        "water_status": state["water_status"],
+        "sites": sites,
+        "threats": {"compromised": compromised, "under_attack": under,
+                    "secure": len(sites) - compromised - under},
+        "patch_remaining_seconds": max(0, int(r["patch_until"] - time.time())),
+        "hints_given": db.count_events(session_id, "hint"),
+        "hint_budget": sess["hint_budget"],
+        "announcements": db.count_events(session_id, "announcement"),
+        "online_count": len(online_user_ids(session_id)),
+    })
+
+
+# ─── CMS-031 逐事故批注（带审计关联，不可由应用层删除）────────────────
+@app.route("/api/events/<int:event_id>/annotation", methods=["POST"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_annotate_event(event_id):
+    data = request.get_json(silent=True) or {}
+    note = (data.get("annotation") or "").strip()
+    if not note:
+        return jsonify(ok=False, error="annotation text is required")
+    event = db.get_event(event_id)
+    if not event:
+        return jsonify(ok=False, error="event not found"), 404
+    user = current_user()
+    updated = db.annotate_event(event_id, note, user["id"])
+    db.write_audit(user["id"], user["username"], "event_annotate",
+                   "event", event_id,
+                   {"session_id": event["session_id"], "annotation": note},
+                   ip=request.remote_addr, session_id=event["session_id"])
+    return jsonify(ok=True, annotation=updated["annotation"])
+
+
+@app.route("/api/sessions/<int:session_id>/annotations")
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_list_annotations(session_id):
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    rows = db.list_annotated_events(session_id)
+    return jsonify(ok=True, annotations=[
+        {"event_id": r["id"], "event_type": r["event_type"], "action": r["action"],
+         "annotation": r["annotation"], "ts": r["ts"]} for r in rows])
+
+
+# ─── CMS-032 约定新闻标题字段管理（不改源码即可编辑 + Socket 推送）──────
+@app.route("/api/bulletin_fields", methods=["GET", "POST"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_bulletin_fields():
+    if request.method == "GET":
+        return jsonify(ok=True,
+                       fields=[dict(r) for r in db.list_bulletin_fields()])
+    data = request.get_json(silent=True) or {}
+    key = (data.get("field_key") or "").strip()
+    headline = (data.get("headline") or "").strip()
+    if not key or not headline:
+        return jsonify(ok=False, error="field_key and headline are required")
+    user = current_user()
+    db.upsert_bulletin_field(key, headline, user["id"])
+    db.write_audit(user["id"], user["username"], "bulletin_field_update",
+                   "bulletin_field", None, {"key": key, "headline": headline},
+                   ip=request.remote_addr)
+    # 即时推送到所有打开的会话仪表盘（TV1/042 数据源，本期仅网页）
+    for sess in db.active_sessions():
+        emit_event(sess["id"], "bulletin_field_updated",
+                   {"field_key": key, "headline": headline})
+    # CMS-040 新闻标题自动广播：broadcast=true 时同步到全局频道并落事件
+    if data.get("broadcast"):
+        for sess in db.active_sessions():
+            db.log_event(sess["id"], user["id"], "announcement",
+                         f"bulletin_{key}", headline)
+            db.save_chat(sess["id"], user["id"], "global", f"📰 {headline}")
+            emit_event(sess["id"], "announcement", {
+                "text": headline, "severity": "LOW",
+                "user": user["display_name"], "ts": time.strftime("%H:%M:%S")})
+            emit_event(sess["id"], "chat_message", {
+                "channel": "global", "user": user["display_name"],
+                "role": user["role"], "message": f"📰 {headline}",
+                "ts": time.strftime("%H:%M:%S")})
+    return jsonify(ok=True, field_key=key, headline=headline)
+
+
+@app.route("/api/bulletin_fields/<field_key>", methods=["DELETE"])
+@role_required("teacher", "dreemar_admin")
+def api_bulletin_field_delete(field_key):
+    if not db.get_bulletin_field(field_key):
+        return jsonify(ok=False, error="field not found"), 404
+    user = current_user()
+    db.delete_bulletin_field(field_key)
+    db.write_audit(user["id"], user["username"], "bulletin_field_delete",
+                   "bulletin_field", None, {"key": field_key},
+                   ip=request.remote_addr)
     return jsonify(ok=True)
+
+
+# ─── CMS-039 个人级私聊（教师/Rogue/管理员定向，带收件校验）────────────
+@app.route("/api/sessions/<int:session_id>/direct_message", methods=["POST"])
+@login_required
+def api_direct_message(session_id):
+    sess = db.get_session(session_id)
+    if not sess:
+        return jsonify(ok=False, error="session not found"), 404
+    data = request.get_json(silent=True) or {}
+    recipient_id = data.get("recipient_id")
+    message = (data.get("message") or "").strip()[:500]
+    if not recipient_id or not message:
+        return jsonify(ok=False, error="recipient_id and message are required")
+    recipient = db.get_user(recipient_id)
+    if not recipient:
+        return jsonify(ok=False, error="recipient not found"), 404
+    user = current_user()
+    role = user["role"]
+    # 收件校验：学生只能给教职工发；教职工可发给会话内任何人
+    if role not in STAFF_ROLES:
+        if recipient["role"] not in STAFF_ROLES:
+            return jsonify(ok=False, error="students may only message staff"), 403
+        if not db.get_participant(session_id, user["id"]):
+            return jsonify(ok=False, error="not a session member"), 403
+    else:
+        # 教职工给学生发私聊，对方须是本会话成员
+        if recipient["role"] not in STAFF_ROLES and not db.get_participant(
+                session_id, recipient_id):
+            return jsonify(ok=False, error="recipient is not in this session"), 403
+    db.save_chat(session_id, user["id"], "direct", message,
+                 recipient_id=recipient_id, delivery_status="delivered")
+    db.write_audit(user["id"], user["username"], "direct_message",
+                   "chat_message", None,
+                   {"session_id": session_id, "recipient_id": recipient_id},
+                   ip=request.remote_addr, session_id=session_id)
+    payload = {"channel": "direct", "from_id": user["id"],
+               "user": user["display_name"], "role": role,
+               "recipient_id": recipient_id, "message": message,
+               "ts": time.strftime("%H:%M:%S")}
+    # 仅投递到收发双方的个人房间（私聊不入队伍/全局房间）
+    for uid in (user["id"], recipient_id):
+        socketio.emit("direct_message", payload, room=f"user_{uid}")
+    return jsonify(ok=True)
+
+
+@app.route("/api/sessions/<int:session_id>/direct_messages/<int:peer_id>")
+@login_required
+def api_direct_thread(session_id, peer_id):
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    user = current_user()
+    peer = db.get_user(peer_id)
+    if not peer:
+        return jsonify(ok=False, error="peer not found"), 404
+    # 仅允许界面中实际列出的收件人，避免通过遍历 id 读取其他私聊。
+    if not any(r["id"] == peer_id for r in _direct_recipients(session_id, user)):
+        return jsonify(ok=False, error="forbidden"), 403
+    rows = db.direct_messages(session_id, user["id"], peer_id)
+    return jsonify(ok=True, messages=[
+        {"from_id": r["user_id"], "user": r["display_name"] or r["username"],
+         "role": r["role"], "recipient_id": r["recipient_id"],
+         "message": r["message"], "ts": r["ts"]} for r in rows])
+
+
+# ─── CMS-041 通信历史：授权查询 + 投递状态（学生仅限本队/全局/自己私聊）──
+@app.route("/api/sessions/<int:session_id>/chat_history")
+@login_required
+def api_chat_history(session_id):
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    user = current_user()
+    role = user["role"]
+    if role in STAFF_ROLES:
+        channels = None  # 教职工可见全部频道（含教师私有与私聊）
+    else:
+        part = db.get_participant(session_id, user["id"])
+        team = part["team"] if part else None
+        # 学生可见 global + 本队 + direct（随后按收发双方过滤私聊）
+        channels = ["global", "direct"] + ([team] if team in ("red", "blue") else [])
+    rows = db.chat_history(session_id, channels)
+    # 学生视角过滤掉不属于自己的私聊
+    if role not in STAFF_ROLES:
+        rows = [r for r in rows if r["channel"] != "direct"
+                or r["user_id"] == user["id"]
+                or r["recipient_id"] == user["id"]]
+    return jsonify(ok=True, messages=[
+        {"channel": r["channel"], "user": r["display_name"] or r["username"],
+         "role": r["role"], "message": r["message"],
+         "recipient_id": r["recipient_id"], "recipient_name": r["recipient_name"],
+         "delivery_status": r["delivery_status"], "ts": r["ts"]}
+        for r in rows])
 
 
 def emit_params(session_id):
@@ -861,6 +1818,16 @@ def api_session_params(session_id):
                 if not 1 <= v <= 50:
                     return jsonify(ok=False, error="hint budget must be 1-50 (or blank)")
                 updates["hint_budget"] = v
+        # CMS-007/014 扩展参数（枚举/范围统一走 session_state 校验）
+        ext_keys = ("class_identifier", "scenario_type", "planned_red", "planned_blue",
+                    "expiry_rule", "attack_frequency", "attack_strength",
+                    "complication_trigger")
+        if any(k in data for k in ext_keys):
+            try:
+                updates.update(sm.validate_session_extensions(
+                    **{k: data[k] for k in ext_keys if k in data}))
+            except ValueError as exc:
+                return jsonify(ok=False, error=str(exc))
     except (TypeError, ValueError):
         return jsonify(ok=False, error="parameters must be numbers")
     if not updates:
@@ -888,9 +1855,22 @@ def api_session_difficulty(session_id):
         return jsonify(ok=False, error="invalid difficulty")
     db.set_difficulty(session_id, difficulty)
     user = current_user()
-    db.log_event(session_id, user["id"], "severity_change", f"difficulty_{difficulty}")
+    applied = None
+    # CMS-011 apply_profile=true 时按难度 profile 重设可调参数
+    if data.get("apply_profile"):
+        profile = sm.get_difficulty_profile(difficulty)
+        applied = {k: profile[k] for k in (
+            "max_simultaneous_targets", "tools_per_team",
+            "security_strength", "recovery_speed", "hint_budget")}
+        db.update_session_params(session_id, **applied)
+        emit_params(session_id)
+    db.log_event(session_id, user["id"], "severity_change", f"difficulty_{difficulty}",
+                 json.dumps({"apply_profile": bool(data.get("apply_profile")),
+                             "applied": applied}))
+    db.write_audit(user["id"], user["username"], "difficulty_change", "session", session_id,
+                   {"difficulty": difficulty, "applied": applied}, ip=request.remote_addr)
     emit_feed(session_id, f"Difficulty set to {difficulty.upper()}", "system", user)
-    return jsonify(ok=True)
+    return jsonify(ok=True, applied=applied)
 
 
 @app.route("/api/sessions/<int:session_id>/assign", methods=["POST"])
@@ -902,15 +1882,29 @@ def api_assign(session_id):
     target = db.get_user(user_id) if user_id else None
     if not target:
         return jsonify(ok=False, error="user not found")
+    actor = current_user()
     if team == "remove":
         db.remove_participant(session_id, user_id)
+        db.write_audit(actor["id"], actor["username"], "participant_remove", "session",
+                       session_id, {"user": target["username"]}, ip=request.remote_addr)
+        # CMS-010 通知该用户旧房间/聊天范围失效
+        emit_event(session_id, "team_reassigned",
+                   {"user_id": user_id, "team": None})
         return jsonify(ok=True)
     if team not in db.TEAMS:
         return jsonify(ok=False, error="invalid team")
+    previous = db.get_participant(session_id, user_id)
+    old_team = previous["team"] if previous else None
     db.assign_participant(session_id, user_id, team)
+    db.write_audit(actor["id"], actor["username"], "participant_reassign", "session",
+                   session_id, {"user": target["username"], "from": old_team, "to": team},
+                   ip=request.remote_addr)
     emit_feed(session_id,
               f"{target['display_name'] or target['username']} assigned to {team.upper()} team",
               "system")
+    # CMS-010 强制该用户重订阅房间、刷新聊天/权限范围
+    emit_event(session_id, "team_reassigned",
+               {"user_id": user_id, "team": team, "old_team": old_team})
     return jsonify(ok=True)
 
 
@@ -928,6 +1922,10 @@ def api_set_scores(session_id):
     user = current_user()
     db.log_event(session_id, user["id"], "severity_change", "score_override",
                  json.dumps({"red": red, "blue": blue}))
+    # CMS-062 分数变更须入不可篡改审计链
+    db.write_audit(user["id"], user["username"], "score_adjust", "session",
+                   session_id, {"red": red, "blue": blue}, ip=request.remote_addr,
+                   session_id=session_id)
     emit_feed(session_id, f"Trainer set scores — Red {red} / Blue {blue}", "system", user)
     emit_scores(session_id)
     return jsonify(ok=True)
@@ -1021,6 +2019,21 @@ def allowed_tools(buttons, sess):
     """First N buttons of a team's ordered list, per the session setting."""
     n = sess["tools_per_team"] or 11
     return buttons[:n]
+
+
+def patch_window_seconds(sess):
+    """CMS-024 补丁时长解析：会话级覆盖 > 全局 app_config > 基线常量 30s。
+
+    基线 30s 与既有玩法 1:1 保持；任何覆盖都必须为正整数。
+    """
+    try:
+        override = sess["patch_duration_seconds"]
+    except (IndexError, KeyError):
+        override = None
+    if override:
+        return max(1, int(override))
+    configured = db.get_config("patch_duration_seconds", PATCH_WINDOW)
+    return max(1, int(configured or PATCH_WINDOW))
 
 
 BLUE_DEFENCES = {
@@ -1173,8 +2186,9 @@ def perform_defence(session_id, user, action, via_rogue=False):
         if not state["active_attack"]:
             updates.update(power_status="restored", water_status="restored")
     elif action == "patch_vulnerability":
-        r["patch_until"] = time.time() + PATCH_WINDOW
-        emit_event(session_id, "patch_active", {"seconds": PATCH_WINDOW})
+        patch_secs = patch_window_seconds(sess)
+        r["patch_until"] = time.time() + patch_secs
+        emit_event(session_id, "patch_active", {"seconds": patch_secs})
 
     if updates:
         db.update_state(session_id, **updates)
@@ -1268,6 +2282,9 @@ def api_announce():
     sess = db.get_session(session_id) if session_id else db.latest_open_session()
     if not sess:
         return jsonify(ok=False, error="no open session")
+    blocked = _guard_lobby(sess["id"], "announce")
+    if blocked:
+        return blocked
 
     user = current_user()
     gateway_ok = gw.trigger_announcement(text, severity)
@@ -1300,6 +2317,9 @@ def api_hint():
     sess = db.get_session(session_id) if session_id else db.latest_open_session()
     if not sess:
         return jsonify(ok=False, error="no open session")
+    blocked = _guard_lobby(sess["id"], "hint")
+    if blocked:
+        return blocked
 
     if sess["hint_budget"] is not None:
         used = db.count_events(sess["id"], "hint")
@@ -1319,29 +2339,34 @@ def api_hint():
         "message": f"[HINT] {message}", "ts": time.strftime("%H:%M:%S"),
     }, channel=team)
     emit_stats(sess["id"])
-    return jsonify(ok=True)
+    # CMS-030 计数回显：已用提示数与预算，便于教师控件实时显示
+    used = db.count_events(sess["id"], "hint")
+    return jsonify(ok=True, hints_used=used,
+                   hint_budget=sess["hint_budget"],
+                   remaining=(None if sess["hint_budget"] is None
+                              else max(0, sess["hint_budget"] - used)))
 
 
 COMPLICATIONS = {
     "storm_warning": {
         "text": "SEVERE STORM WARNING — high winds approaching the city grid. Expect instability.",
-        "severity": "MEDIUM", "vfx": None,
+        "severity": "MEDIUM", "vfx": None, "availability": "degraded",
     },
     "power_fluctuation": {
         "text": "POWER FLUCTUATION detected across the CBD feeder network. Crews investigating.",
-        "severity": "MEDIUM", "vfx": "power",
+        "severity": "MEDIUM", "vfx": "power", "availability": "degraded",
     },
     "network_failure": {
         "text": "NETWORK FAILURE — city communications degraded. Response times impacted.",
-        "severity": "HIGH", "vfx": None,
+        "severity": "HIGH", "vfx": None, "availability": "offline",
     },
     "traffic_incident": {
         "text": "TRAFFIC CONTROL FAILURE — signals down across the city grid. Major congestion expected.",
-        "severity": "MEDIUM", "vfx": None,
+        "severity": "MEDIUM", "vfx": None, "availability": "degraded",
     },
     "emergency_event": {
         "text": "CITY EMERGENCY DECLARED — all services moving to emergency response protocols.",
-        "severity": "HIGH", "vfx": None,
+        "severity": "HIGH", "vfx": None, "availability": "offline",
     },
 }
 
@@ -1357,22 +2382,34 @@ def api_complication():
     sess = db.latest_open_session()
     if not sess:
         return jsonify(ok=False, error="no open session")
+    blocked = _guard_lobby(sess["id"], "complication")
+    if blocked:
+        return blocked
 
     spec = COMPLICATIONS[kind]
     user = current_user()
     gw.trigger_announcement(spec["text"], spec["severity"])
     if with_vfx and spec["vfx"] == "power":
         gw.fire_power_attack(spec["severity"])
+    # CMS-034 持久化目标可用性状态变化（不只是公告）
+    availability = spec.get("availability", "degraded")
+    db.update_state(sess["id"], target_availability=availability,
+                    active_complication=kind)
     db.log_event(sess["id"], user["id"], "announcement", f"complication_{kind}",
-                 spec["text"])
+                 json.dumps({"text": spec["text"], "availability": availability}))
     emit_event(sess["id"], "announcement", {
         "text": spec["text"], "severity": spec["severity"],
         "user": "CITY ALERT", "ts": time.strftime("%H:%M:%S"),
     })
+    emit_event(sess["id"], "complication_state", {
+        "kind": kind, "availability": availability})
     emit_feed(sess["id"], f"Complication injected: {kind.replace('_', ' ')}", "announce")
     _announce_to_global_chat(sess["id"], user, spec["text"], spec["severity"])
     emit_stats(sess["id"])
-    return jsonify(ok=True)
+    db.write_audit(user["id"], user["username"], "complication_inject",
+                   "session", sess["id"], {"kind": kind, "availability": availability},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, availability=availability, active_complication=kind)
 
 
 @app.route("/api/rogue/severity", methods=["POST"])
@@ -1383,6 +2420,9 @@ def api_rogue_severity():
     sess = db.latest_open_session()
     if not sess:
         return jsonify(ok=False, error="no open session")
+    blocked = _guard_lobby(sess["id"], "rogue_severity")
+    if blocked:
+        return blocked
     state = db.get_state(sess["id"])
     idx = SEVERITIES.index(state["severity"]) if state["severity"] in SEVERITIES else 0
     if direction == "up":
@@ -1415,6 +2455,9 @@ def api_rogue_security():
     sess = db.latest_open_session()
     if not sess:
         return jsonify(ok=False, error="no open session")
+    blocked = _guard_lobby(sess["id"], "rogue_security")
+    if blocked:
+        return blocked
     current = sess["security_strength"] or 2
     new = min(3, current + 1) if direction == "up" else max(1, current - 1)
     db.update_session_params(sess["id"], security_strength=new)
@@ -1439,6 +2482,9 @@ def api_rogue_nudge():
     sess = db.latest_open_session()
     if not sess:
         return jsonify(ok=False, error="no open session")
+    blocked = _guard_lobby(sess["id"], "rogue_nudge")
+    if blocked:
+        return blocked
     delta = 5 if direction == "support" else -5
     if team == "red":
         db.adjust_scores(sess["id"], red_delta=delta)
@@ -1449,6 +2495,58 @@ def api_rogue_nudge():
     db.log_event(sess["id"], user["id"], "severity_change", f"rogue_{direction}_{team}")
     emit_scores(sess["id"])
     _check_red_win(sess["id"])
+    return jsonify(ok=True)
+
+
+# ─── Rogue 定时指令（CMS-035）───────────────────────────────────────
+@app.route("/api/sessions/<int:session_id>/instructions", methods=["GET", "POST"])
+@role_required("rogue_admin", "dreemar_admin", "teacher")
+def api_instructions(session_id):
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    user = current_user()
+    if request.method == "GET":
+        rows = db.list_scheduled_instructions(session_id)
+        return jsonify(ok=True, instructions=[dict(r) for r in rows])
+
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+    team = data.get("team", "global")
+    delay_seconds = data.get("delay_seconds")
+    run_at_iso = data.get("run_at")
+    if not text:
+        return jsonify(ok=False, error="instruction text is required")
+    if team not in ("red", "blue", "global"):
+        return jsonify(ok=False, error="team must be red, blue or global")
+    # 支持相对秒数（便于离线测试）或绝对 ISO 时间
+    if delay_seconds is not None:
+        run_at = (datetime.now() + timedelta(seconds=int(delay_seconds))).strftime("%Y-%m-%d %H:%M:%S")
+    elif run_at_iso:
+        try:
+            run_at = datetime.fromisoformat(run_at_iso).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return jsonify(ok=False, error="run_at must be ISO datetime")
+    else:
+        return jsonify(ok=False, error="delay_seconds or run_at is required")
+    instr_id = db.schedule_instruction(session_id, team, text, run_at, user["id"])
+    db.write_audit(user["id"], user["username"], "instruction_schedule",
+                   "scheduled_instruction", instr_id,
+                   {"session_id": session_id, "team": team, "run_at": run_at},
+                   ip=request.remote_addr)
+    return jsonify(ok=True, instruction_id=instr_id, run_at=run_at)
+
+
+@app.route("/api/instructions/<int:instruction_id>/cancel", methods=["POST"])
+@role_required("rogue_admin", "dreemar_admin", "teacher")
+def api_cancel_instruction(instruction_id):
+    # 定时指令表无单独 get；按 id 查找后软删（标记 done 视为取消）
+    target = db.get_scheduled_instruction(instruction_id)
+    if not target:
+        return jsonify(ok=False, error="instruction not found"), 404
+    db.mark_instruction_done(instruction_id)
+    user = current_user()
+    db.write_audit(user["id"], user["username"], "instruction_cancel",
+                   "scheduled_instruction", instruction_id, ip=request.remote_addr)
     return jsonify(ok=True)
 
 
@@ -1467,23 +2565,31 @@ def on_join(data):
     if not session_id or not db.get_session(session_id):
         return
     role = session["role"]
-    join_room(f"session_{session_id}")
+    uid = session["user_id"]
+    base = f"session_{session_id}"
+    # CMS-039 个人房间：私聊只投递到收发双方，不进队伍/全局房间
+    join_room(f"user_{uid}")
+    join_room(base)
     if role in STAFF_ROLES:
-        join_room(f"session_{session_id}_red")
-        join_room(f"session_{session_id}_blue")
-        join_room(f"session_{session_id}_staff")
+        join_room(f"{base}_red")
+        join_room(f"{base}_blue")
+        join_room(f"{base}_staff")
     else:
-        part = db.get_participant(session_id, session["user_id"])
+        # CMS-037/038 服务端强制频道隔离：先离开两队房间，再只加入本队。
+        # 这样换队后客户端重新 join 即自动撤销旧队伍订阅（CMS-010）。
+        leave_room(f"{base}_red")
+        leave_room(f"{base}_blue")
+        part = db.get_participant(session_id, uid)
         if part and part["team"] in ("red", "blue"):
-            join_room(f"session_{session_id}_{part['team']}")
+            join_room(f"{base}_{part['team']}")
 
     # Presence: mark this user online in the session
     sid = request.sid
     if sid not in _socket_index:
         with _presence_lock:
-            _socket_index[sid] = (session_id, session["user_id"])
+            _socket_index[sid] = (session_id, uid)
             users = _presence.setdefault(session_id, {})
-            users[session["user_id"]] = users.get(session["user_id"], 0) + 1
+            users[uid] = users.get(uid, 0) + 1
         emit_presence(session_id)
 
 
@@ -1652,6 +2758,40 @@ def _ari_evaluate(sess, level):
                     "decisive action — or step in to rebalance.")
 
 
+def process_due_instructions(now_iso=None):
+    """CMS-035 投递所有到期定时指令到对应频道（可独立离线调用/测试）。
+
+    返回已处理指令 id 列表。global 进全局频道，red/blue 进对应队伍频道。
+    """
+    now_iso = now_iso or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    processed = []
+    for instr in db.due_instructions(now_iso):
+        channel = "global" if instr["team"] == "global" else instr["team"]
+        db.save_chat(instr["session_id"], instr["created_by"], channel,
+                     f"[SCHEDULED] {instr['text']}")
+        db.mark_instruction_done(instr["id"])
+        db.write_audit(instr["created_by"], "rogue_admin", "instruction_delivered",
+                       "scheduled_instruction", instr["id"],
+                       {"session_id": instr["session_id"], "team": instr["team"]})
+        emit_event(instr["session_id"], "chat_message", {
+            "channel": channel, "user": "Rogue Admin", "role": "rogue_admin",
+            "message": f"[SCHEDULED] {instr['text']}",
+            "ts": time.strftime("%H:%M:%S"),
+        }, channel=None if channel == "global" else channel)
+        processed.append(instr["id"])
+    return processed
+
+
+def instruction_ticker():
+    """每秒轮询到期定时指令并投递。"""
+    while True:
+        socketio.sleep(1)
+        try:
+            process_due_instructions()
+        except Exception as e:
+            print(f"[INSTRUCTION] error: {e}")
+
+
 def ari_ticker():
     while True:
         socketio.sleep(ARI_TICK)
@@ -1695,10 +2835,32 @@ def score_ticker():
             print(f"[TICKER] error: {e}")
 
 
+def evaluate_countdown_warning(sess, remaining):
+    """CMS-040 倒计时预警：剩余时间到达配置阈值时发一次全局公告。
+
+    独立于后台线程，便于离线测试；每个会话只预警一次（_countdown_warned），
+    reset/extend 会清除该标记。返回是否本次触发。
+    """
+    warn_at = db.get_config("countdown_warning_seconds", 60) or 0
+    if not (0 < remaining <= warn_at) or sess["id"] in _countdown_warned:
+        return False
+    _countdown_warned.add(sess["id"])
+    msg = f"TIME WARNING — only {remaining} seconds remaining"
+    db.log_event(sess["id"], None, "announcement", "countdown_warning", msg)
+    emit_event(sess["id"], "announcement", {
+        "text": msg, "severity": "HIGH",
+        "user": "SYSTEM", "ts": time.strftime("%H:%M:%S")})
+    emit_feed(sess["id"], msg, "system")
+    return True
+
+
 def timer_ticker():
-    """1s countdown for timed sessions; auto-ends them when time runs out.
+    """1s countdown for timed sessions. On reaching zero, applies the
+    session's CMS-012 expiry rule (end / freeze / continue).
+
     Only 'active' sessions are returned by db.active_sessions(), so pausing
-    the session pauses the clock."""
+    the session pauses the clock. 'continue' sessions stay active at 0 and
+    only emit a one-off overdue warning (tracked in _overdue_warned)."""
     while True:
         socketio.sleep(1)
         try:
@@ -1709,9 +2871,29 @@ def timer_ticker():
                 remaining = max(0, remaining - 1)
                 db.set_time_remaining(sess["id"], remaining)
                 emit_event(sess["id"], "timer_update", {"remaining_seconds": remaining})
+                # CMS-040 倒计时预警：剩余时间到达配置阈值时发一次全局公告
+                evaluate_countdown_warning(sess, remaining)
                 if remaining == 0:
-                    print(f"[TIMER] Session {sess['id']} time expired — auto-ending")
-                    end_session(sess["id"], None)
+                    decision = sm.apply_expiry_rule(sess)
+                    if decision["action"] == "end":
+                        print(f"[TIMER] Session {sess['id']} time expired — auto-ending")
+                        end_session(sess["id"], None)
+                    elif decision["action"] == "pause":
+                        db.set_session_status(sess["id"], "paused")
+                        db.log_event(sess["id"], None, "severity_change", "auto_paused_expiry")
+                        emit_feed(sess["id"], "TIME EXPIRED — session auto-paused (freeze rule)",
+                                  "system")
+                        emit_event(sess["id"], "session_status",
+                                   {"status": "paused", "stage": "paused"})
+                    else:  # hold / continue
+                        if sess["id"] not in _overdue_warned:
+                            _overdue_warned.add(sess["id"])
+                            emit_feed(sess["id"],
+                                      "TIMER AT ZERO — session continues; trainer must end it manually",
+                                      "system")
+                            emit_event(sess["id"], "session_overdue", {"status": "active"})
+                else:
+                    _overdue_warned.discard(sess["id"])
         except Exception as e:
             print(f"[TIMER] error: {e}")
 
@@ -1753,6 +2935,7 @@ if __name__ == "__main__":
     socketio.start_background_task(score_ticker)
     socketio.start_background_task(timer_ticker)
     socketio.start_background_task(ari_ticker)
+    socketio.start_background_task(instruction_ticker)
     print("=" * 60)
     print("  Dreemar CMS — Cyber War Games control room")
     cms_port = int(os.environ.get("CMS_PORT", "5000"))

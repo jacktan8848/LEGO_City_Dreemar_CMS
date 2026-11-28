@@ -9,6 +9,11 @@
     <div class="panel">
       <div class="panel-title">Create a Session</div>
       <form id="create-session-form" class="stack-form">
+        <label>Reuse a template (optional)
+          <select id="new-session-template"><option value="">Manual setup</option>
+            {% for t in templates %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+          </select>
+        </label>
         <input id="new-session-name" maxlength="80" placeholder="Session name (e.g. Wednesday Class 10B)" required>
         <div class="btn-row">
           <label>Difficulty
@@ -52,6 +57,26 @@
           <label>Hint budget
             <input id="new-session-hints" type="number" min="1" max="50" placeholder="unlimited">
           </label>
+        <div class="btn-row">
+          <label>Class ID
+            <input id="new-session-class" maxlength="40" placeholder="e.g. 10B">
+          </label>
+          <label>Scenario
+            <select id="new-session-scenario">
+              <option value="">(default)</option>
+              <option value="POWER_STATION_ATTACK">Power station attack</option>
+              <option value="WATER_ATTACK">Water attack</option>
+              <option value="MIXED">Mixed</option>
+            </select>
+          </label>
+        </div>
+        <div class="btn-row">
+          <label>Planned Red
+            <input id="new-session-planned-red" type="number" min="0" max="50" placeholder="0">
+          </label>
+          <label>Planned Blue
+            <input id="new-session-planned-blue" type="number" min="0" max="50" placeholder="0">
+          </label>
           <label>ARI
             <select id="new-session-ari">
               <option value="0">Off</option>
@@ -59,11 +84,18 @@
               <option value="2">Assist</option>
             </select>
           </label>
+          <label>On timer expiry
+            <select id="new-session-expiry">
+              <option value="end" selected>End session</option>
+              <option value="freeze">Auto-pause (freeze)</option>
+              <option value="continue">Keep running (manual end)</option>
+            </select>
+          </label>
           <button class="btn btn-primary" type="submit">Create</button>
         </div>
         <div class="hintline">Leave time limit empty for no limit — Blue wins if Red is below 100 when it expires.
           Security strength scales Blue's defence effects; recovery speed scales restore/recover/emergency actions;
-          hint budget caps hints per session (blank = unlimited).</div>
+          hint budget caps hints per session (blank = unlimited). The 10 AR sites (W1–W5, P1–P5) are fixed regardless of the simultaneous-target cap.</div>
       </form>
     </div>
 
@@ -91,6 +123,30 @@
         </tbody>
       </table>
     </div>
+    <div class="panel">
+      <div class="panel-title">Session Templates
+        <em class="muted">(configuration only — no students are stored)</em>
+      </div>
+      <form id="save-template-form" class="btn-row">
+        <input id="tpl-name" maxlength="60" placeholder="Template name" required>
+        <button class="btn btn-primary" type="submit">Save current setup</button>
+      </form>
+      <table class="table">
+        <tbody id="template-rows">
+          {% for t in templates %}
+          <tr>
+            <td>{{ t.name }}</td>
+            <td class="actions">
+              <button class="btn btn-sm btn-ghosted" data-tpl-use="{{ t.id }}">Create session</button>
+              <button class="btn btn-sm btn-danger" data-tpl-del="{{ t.id }}">Delete</button>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td class="muted">No templates yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   </div>
 
   <div>
@@ -103,7 +159,13 @@
         <button class="btn btn-primary" data-session-status="active">Start / Resume</button>
         <button class="btn btn-ghosted" data-session-status="paused">Pause</button>
         <button class="btn btn-danger" data-session-status="ended" data-confirm="End the session?">End</button>
+        <button class="btn btn-warn" id="reset-session" data-confirm="Reset the session? Scores, levels and timer are cleared; history and audit are kept.">Reset to lobby</button>
+        <a class="btn btn-ghosted" href="{{ url_for('teacher_operations', session_id=selected.id) }}">Teaching Tools</a>
+        {% if selected.expiry_rule == 'freeze' and selected.status == 'paused' %}
+        <button class="btn btn-ghosted" id="extend-session">Grant +5 min</button>
+        {% endif %}
       </div>
+      <div class="hintline">State machine: waiting → active ⇄ paused → ended. Illegal changes are rejected (HTTP 409) and audited. Reset returns the session to the waiting room without deleting its history.</div>
     </div>
 
     <div class="panel">
@@ -211,10 +273,19 @@
 <script>
 document.getElementById("create-session-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const templateId = document.getElementById("new-session-template").value;
   const name = document.getElementById("new-session-name").value.trim();
+  if (templateId) {
+    const result = await apiPost(`/api/templates/${templateId}/instantiate`, { name });
+    if (result.ok) location.href = `/teacher/sessions?session_id=${result.session_id}`;
+    else toast(result.error, "error");
+    return;
+  }
   const difficulty = document.getElementById("new-session-difficulty").value;
   const tl = document.getElementById("new-session-timelimit").value.trim();
   const hb = document.getElementById("new-session-hints").value.trim();
+  const pr = document.getElementById("new-session-planned-red").value.trim();
+  const pb = document.getElementById("new-session-planned-blue").value.trim();
   const res = await apiPost("/api/sessions", {
     name, difficulty, time_limit_minutes: tl === "" ? null : parseInt(tl),
     max_simultaneous_targets: parseInt(document.getElementById("new-session-maxtargets").value),
@@ -223,9 +294,14 @@ document.getElementById("create-session-form").addEventListener("submit", async 
     recovery_speed: parseInt(document.getElementById("new-session-recovery").value),
     hint_budget: hb === "" ? null : parseInt(hb),
     ari_level: parseInt(document.getElementById("new-session-ari").value),
+    class_identifier: document.getElementById("new-session-class").value.trim(),
+    scenario_type: document.getElementById("new-session-scenario").value || null,
+    planned_red: pr === "" ? null : parseInt(pr),
+    planned_blue: pb === "" ? null : parseInt(pb),
+    expiry_rule: document.getElementById("new-session-expiry").value,
   });
   if (res.ok) location.href = `/teacher/sessions?session_id=${res.session_id}`;
-  else toast(res.error, "error");
+  else toast(res.detail || res.error, "error");
 });
 
 {% if selected %}
@@ -235,8 +311,23 @@ document.querySelectorAll("[data-session-status]").forEach(btn => {
   btn.addEventListener("click", async () => {
     if (btn.dataset.confirm && !confirm(btn.dataset.confirm)) return;
     const res = await apiPost(`/api/sessions/${SID}/status`, { status: btn.dataset.sessionStatus });
-    if (res.ok) location.reload(); else toast(res.error, "error");
+    if (res.ok) location.reload(); else toast(res.detail || res.error, "error");
   });
+});
+
+const resetBtn = document.getElementById("reset-session");
+if (resetBtn) resetBtn.addEventListener("click", async () => {
+  if (!confirm(resetBtn.dataset.confirm)) return;
+  const res = await apiPost(`/api/sessions/${SID}/reset`, {});
+  if (res.ok) { toast("Session reset to waiting room", "ok"); location.reload(); }
+  else toast(res.detail || res.error, "error");
+});
+
+const extendBtn = document.getElementById("extend-session");
+if (extendBtn) extendBtn.addEventListener("click", async () => {
+  const res = await apiPost(`/api/sessions/${SID}/extend`, {});
+  if (res.ok) { toast("+5 min grace granted", "ok"); location.reload(); }
+  else toast(res.detail || res.error, "error");
 });
 
 document.getElementById("apply-params").onclick = async () => {
@@ -261,5 +352,42 @@ document.querySelectorAll("[data-assign]").forEach(btn => {
   });
 });
 {% endif %}
+
+// CMS-015 模板：保存当前表单配置、从模板新建、删除
+const tplForm = document.getElementById("save-template-form");
+if (tplForm) tplForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("tpl-name").value.trim();
+  if (!name) return;
+  const res = await apiPost("/api/templates", {
+    name,
+    difficulty: document.getElementById("new-session-difficulty").value,
+    time_limit_minutes: document.getElementById("new-session-timelimit").value || null,
+    class_identifier: document.getElementById("new-session-class").value.trim(),
+    scenario_type: document.getElementById("new-session-scenario").value || null,
+    expiry_rule: document.getElementById("new-session-expiry").value,
+    tools_per_team: parseInt(document.getElementById("new-session-tools").value),
+  });
+  if (res.ok) { toast("Template saved", "ok"); location.reload(); }
+  else toast(res.error, "error");
+});
+
+document.querySelectorAll("[data-tpl-use]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const name = prompt("Name for the new session created from this template:");
+    if (name === null) return;
+    const res = await apiPost(`/api/templates/${btn.dataset.tplUse}/instantiate`, { name });
+    if (res.ok) location.href = `/teacher/sessions?session_id=${res.session_id}`;
+    else toast(res.error, "error");
+  });
+});
+
+document.querySelectorAll("[data-tpl-del]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    if (!confirm("Delete this template?")) return;
+    const res = await apiDelete(`/api/templates/${btn.dataset.tplDel}`);
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
 </script>
 {% endblock %}

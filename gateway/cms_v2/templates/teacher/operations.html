@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+{% block title %}Teaching Tools — Training Console{% endblock %}
+{% block content %}
+<div class="dash-header">
+  <div><h1>Teaching Tools</h1><p class="muted">Supervision, battle overview, bulletin fields, score rules and scheduled instructions.</p></div>
+  <form method="get" class="btn-row"><label>Session <select name="session_id" onchange="this.form.submit()">
+    {% for s in sessions %}<option value="{{ s.id }}" {{ 'selected' if sess and sess.id == s.id }}>{{ s.name }} ({{ s.status }})</option>{% endfor %}
+  </select></label><noscript><button class="btn">Open</button></noscript></form>
+</div>
+
+{% if not sess %}
+<div class="panel"><p>No session yet. <a href="{{ url_for('teacher_sessions') }}">Create a session</a> to use live teaching tools. Score rules and bulletin fields remain available below.</p></div>
+{% endif %}
+
+<div class="grid grid-2col">
+  {% if sess %}
+  <div class="panel">
+    <div class="panel-title">Participant Oversight <span id="oversight-count" class="badge"></span></div>
+    <table class="table"><thead><tr><th>Participant</th><th>Team</th><th>Presence</th><th>Latest action</th></tr></thead>
+      <tbody id="oversight-rows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody></table>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Complete Battle Overview <span class="badge">CMS learning score</span></div>
+    <div id="battle-summary" class="hintline" style="margin-top:0">Loading…</div>
+    <div id="battle-sites" class="btn-grid" style="margin-top:0.8rem"></div>
+    <div class="hintline">Ten-site health uses the current incident feed; mock/live provenance is retained in the report.</div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Optional Five-stage Timer <span id="five-stage-status" class="badge">{{ 'ON' if five_stage_enabled else 'OFF' }}</span></div>
+    <p class="muted">Optional automatic escalation. It never overrides an effective Blue defence clear.</p>
+    <div class="btn-row"><button class="btn btn-primary" id="toggle-five-stage" data-enabled="{{ '1' if five_stage_enabled else '0' }}">{{ 'Disable' if five_stage_enabled else 'Enable' }} timer</button></div>
+    <div id="five-stage-detail" class="hintline" role="status"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Scheduled Instructions</div>
+    <form id="instruction-form" class="stack-form">
+      <input id="instruction-text" maxlength="500" placeholder="Instruction text" required>
+      <div class="btn-row">
+        <select id="instruction-team"><option value="global">All participants</option><option value="red">Red Team</option><option value="blue">Blue Team</option></select>
+        <label>Delay (seconds) <input id="instruction-delay" type="number" min="0" value="60" required></label>
+        <button class="btn btn-primary" type="submit">Schedule</button>
+      </div>
+    </form>
+    <table class="table" style="margin-top:1rem"><thead><tr><th>Run at</th><th>Audience</th><th>Instruction</th><th>Status</th><th></th></tr></thead><tbody id="instruction-rows">
+      {% for i in instructions %}<tr><td>{{ i.run_at }}</td><td>{{ i.team }}</td><td>{{ i.text }}</td><td>{{ 'Done / cancelled' if i.done else 'Pending' }}</td><td>{% if not i.done %}<button class="btn btn-sm btn-danger" data-cancel-instruction="{{ i.id }}">Cancel</button>{% endif %}</td></tr>
+      {% else %}<tr><td colspan="5" class="muted">No instructions scheduled.</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  {% endif %}
+
+  <div class="panel">
+    <div class="panel-title">News / Bulletin Fields</div>
+    <form id="bulletin-form" class="stack-form">
+      <input id="bulletin-key" maxlength="60" placeholder="Field key (e.g. power_l1)" required>
+      <input id="bulletin-headline" maxlength="200" placeholder="News headline" required>
+      <label class="checkline"><input type="checkbox" id="bulletin-broadcast"> Broadcast immediately to all active sessions</label>
+      <button class="btn btn-primary" type="submit">Save headline</button>
+    </form>
+    <table class="table" style="margin-top:1rem"><thead><tr><th>Key</th><th>Headline</th><th></th></tr></thead><tbody id="bulletin-rows">
+      {% for f in fields %}<tr><td>{{ f.field_key }}</td><td>{{ f.headline }}</td><td><button class="btn btn-sm btn-danger" data-delete-bulletin="{{ f.field_key }}">Delete</button></td></tr>
+      {% else %}<tr><td colspan="3" class="muted">No bulletin fields yet.</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Scoring Rules <span class="badge">{{ 'ADMIN EDIT' if can_edit_rules else 'TEACHER READ ONLY' }}</span></div>
+    <p class="muted">Changes apply to discrete action scores; the passive Red score tick remains governed by the existing game rules.</p>
+    <table class="table"><thead><tr><th>Event</th><th>Team</th><th>Delta</th><th>Cooldown (s)</th><th>Enabled</th>{% if can_edit_rules %}<th></th>{% endif %}</tr></thead><tbody>
+      {% for rule in rules %}<tr><td>{{ rule.event_kind }}</td><td>{{ rule.team or 'Any' }}</td><td>{{ rule.delta }}</td><td>{{ rule.cooldown_sec }}</td><td>{{ 'Yes' if rule.enabled else 'No' }}</td>
+      {% if can_edit_rules %}<td><button class="btn btn-sm btn-ghosted" data-edit-rule="{{ rule.id }}" data-rule-name="{{ rule.event_kind }}" data-rule-delta="{{ rule.delta }}" data-rule-cooldown="{{ rule.cooldown_sec }}" data-rule-enabled="{{ rule.enabled }}">Edit</button></td>{% endif %}</tr>{% endfor %}
+    </tbody></table>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const teachingSessionId = {{ sess.id if sess else 'null' }};
+
+async function loadOversight() {
+  if (!teachingSessionId) return;
+  const r = await fetch(`/api/sessions/${teachingSessionId}/oversight`);
+  const res = await r.json();
+  if (!res.ok) return;
+  document.getElementById("oversight-count").textContent = `${res.online_count} / ${res.total} online`;
+  const rows = document.getElementById("oversight-rows");
+  rows.replaceChildren();
+  if (!res.roster.length) rows.innerHTML = '<tr><td colspan="4" class="muted">No participants assigned.</td></tr>';
+  res.roster.forEach(p => {
+    const row = document.createElement("tr");
+    [p.display_name || p.username, p.team, p.online ? "Online" : "Offline", `${p.last_action || "No activity"} ${p.last_ts || ""}`].forEach(text => {
+      const cell = document.createElement("td"); cell.textContent = text; row.appendChild(cell);
+    });
+    rows.appendChild(row);
+  });
+}
+
+async function loadBattle() {
+  if (!teachingSessionId) return;
+  const r = await fetch(`/api/sessions/${teachingSessionId}/battle_overview`);
+  const res = await r.json();
+  if (!res.ok) return;
+  const o = res.overview;
+  document.getElementById("battle-summary").textContent = `${o.stage} · ${o.difficulty} · Red ${o.red_score} / Blue ${o.blue_score} · Severity ${o.severity} · Hints ${o.hints_given}${o.hint_budget == null ? '' : '/' + o.hint_budget} · Announcements ${o.announcements} · ${o.online_count} online`;
+  const sites = document.getElementById("battle-sites"); sites.replaceChildren();
+  o.sites.forEach(s => {
+    const badge = document.createElement("span"); badge.className = `badge site-${s.status}`;
+    badge.textContent = `${s.site} · L${s.level} · ${s.status.replace('_', ' ')}`; sites.appendChild(badge);
+  });
+}
+
+const fiveStageButton = document.getElementById("toggle-five-stage");
+if (fiveStageButton) {
+  const loadFiveStage = async () => {
+    const r = await fetch(`/api/sessions/${teachingSessionId}/five_stage`);
+    const res = await r.json();
+    document.getElementById("five-stage-detail").textContent = res.enabled ? `Current stage: ${res.stage == null ? 'not started' : res.stage}; elapsed ${Math.floor(res.elapsed_seconds)}s of ${res.planned_seconds || 'unlimited'}s.` : "Automatic escalation is off.";
+  };
+  fiveStageButton.onclick = async () => {
+    const res = await apiPost(`/api/sessions/${teachingSessionId}/five_stage`, { enabled: fiveStageButton.dataset.enabled !== "1" });
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  };
+  loadFiveStage();
+}
+
+const instructionForm = document.getElementById("instruction-form");
+if (instructionForm) instructionForm.onsubmit = async e => {
+  e.preventDefault();
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/instructions`, {
+    text: document.getElementById("instruction-text").value.trim(),
+    team: document.getElementById("instruction-team").value,
+    delay_seconds: parseInt(document.getElementById("instruction-delay").value),
+  });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+};
+document.querySelectorAll("[data-cancel-instruction]").forEach(btn => btn.onclick = async () => {
+  const res = await apiPost(`/api/instructions/${btn.dataset.cancelInstruction}/cancel`, {});
+  if (res.ok) location.reload(); else toast(res.error, "error");
+});
+
+document.getElementById("bulletin-form").onsubmit = async e => {
+  e.preventDefault();
+  const res = await apiPost("/api/bulletin_fields", {
+    field_key: document.getElementById("bulletin-key").value.trim(),
+    headline: document.getElementById("bulletin-headline").value.trim(),
+    broadcast: document.getElementById("bulletin-broadcast").checked,
+  });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+};
+document.querySelectorAll("[data-delete-bulletin]").forEach(btn => btn.onclick = async () => {
+  if (!confirm(`Delete bulletin field ${btn.dataset.deleteBulletin}?`)) return;
+  const res = await apiDelete(`/api/bulletin_fields/${encodeURIComponent(btn.dataset.deleteBulletin)}`);
+  if (res.ok) location.reload(); else toast(res.error, "error");
+});
+document.querySelectorAll("[data-edit-rule]").forEach(btn => btn.onclick = async () => {
+  const delta = prompt(`Score delta for ${btn.dataset.ruleName}:`, btn.dataset.ruleDelta);
+  if (delta === null) return;
+  const cooldown = prompt("Cooldown in seconds:", btn.dataset.ruleCooldown);
+  if (cooldown === null) return;
+  const res = await apiPost(`/api/score_rules/${btn.dataset.editRule}`, {
+    delta: parseInt(delta), cooldown_sec: parseInt(cooldown), enabled: btn.dataset.ruleEnabled === "1",
+  });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+});
+loadOversight(); loadBattle();
+if (teachingSessionId) setInterval(() => { loadOversight(); loadBattle(); }, 5000);
+</script>
+{% endblock %}

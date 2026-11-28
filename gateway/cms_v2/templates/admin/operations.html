@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block title %}System Operations — Training Console{% endblock %}
+{% block content %}
+<h1>System Operations</h1>
+<p class="muted">Local-only maintenance tools. All operations are restricted to administrators and audited.</p>
+
+<div class="grid grid-2col">
+  <div class="panel">
+    <div class="panel-title">Database Backup & Restore</div>
+    <button class="btn btn-primary" id="create-backup">Create backup</button>
+    <table class="table" style="margin-top: 1rem;">
+      <thead><tr><th>Backup</th><th></th></tr></thead>
+      <tbody id="backup-list">
+        {% for file in backups|sort(attribute='name', reverse=true) %}
+        <tr><td>{{ file.name }}</td><td><button class="btn btn-sm btn-danger" data-restore="{{ file.name }}">Restore</button></td></tr>
+        {% else %}<tr><td colspan="2" class="muted">No backups yet.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    <div class="hintline">Restoring replaces the current database. A pre-restore snapshot is kept automatically; use a maintenance window.</div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Service Diagnostics</div>
+    <button class="btn btn-ghosted" id="refresh-diagnostics">Refresh diagnostics</button>
+    <table class="table" style="margin-top: 1rem;"><tbody>
+      <tr><td>Gateway reachable</td><td id="diag-gateway">{{ 'Yes' if diagnostics.gateway_reachable else 'No — check the local gateway' }}</td></tr>
+      <tr><td>Database ({{ diagnostics.database.path_name }})</td><td id="diag-database">{{ diagnostics.database.integrity }}</td></tr>
+      <tr><td>Audit chain</td><td id="diag-audit">{{ 'Valid' if diagnostics.audit_chain.ok else 'Broken at ID ' ~ diagnostics.audit_chain.broken_id }}</td></tr>
+      <tr><td>Last event</td><td id="diag-last-event">{{ diagnostics.last_event_ts or 'No events yet' }}</td></tr>
+      <tr><td>Schema version</td><td id="diag-version">{{ diagnostics.version.schema_version }}</td></tr>
+      <tr><td>Users / sessions / audit</td><td id="diag-counts">{{ diagnostics.counts.users }} / {{ diagnostics.counts.sessions }} / {{ diagnostics.counts.audit_entries }}</td></tr>
+    </tbody></table>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Service Configuration</div>
+    <table class="table">
+      <thead><tr><th>Key</th><th>Value</th><th>Type</th><th></th></tr></thead>
+      <tbody>{% for item in config %}
+        <tr>
+          <td>{{ item.key }}{% if item.is_secret %}<em class="muted"> secret</em>{% endif %}</td>
+          <td><input id="config-value-{{ loop.index }}" value="{{ '' if item.is_secret else item.value }}" placeholder="{{ 'Enter new secret (not displayed)' if item.is_secret else '' }}" {% if item.is_secret %}type="password" autocomplete="new-password"{% endif %}></td>
+          <td>{{ item.value_type }}</td>
+          <td><button class="btn btn-sm btn-ghosted" data-config-key="{{ item.key }}" data-config-index="{{ loop.index }}" data-secret="{{ item.is_secret }}">Save</button></td>
+        </tr>
+      {% else %}<tr><td colspan="4" class="muted">No configurable entries yet.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    <form id="config-form" class="stack-form" style="margin-top: 1rem;">
+      <div class="panel-title">Add / Update Setting</div>
+      <input id="config-key" placeholder="Configuration key" required maxlength="100">
+      <input id="config-new-value" placeholder="Value" required>
+      <label class="checkline"><input type="checkbox" id="config-secret"> Treat as secret (value is never displayed)</label>
+      <button class="btn btn-primary" type="submit">Save setting</button>
+    </form>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Security Audit</div>
+    <p>Verify the append-only audit hash chain, or export the complete local CSV log.</p>
+    <div class="btn-row">
+      <button class="btn btn-primary" id="verify-audit">Verify audit chain</button>
+      <a class="btn btn-ghosted" href="{{ url_for('api_admin_audit_export') }}" download>Export audit CSV</a>
+    </div>
+    <div id="audit-result" class="hintline" role="status"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">ARI Future Interface <span class="badge">PLACEHOLDER</span></div>
+    <p class="muted">CMS-068 supplies an integration contract only. No live ARI, LLM or external API is enabled.</p>
+    <table class="table"><tbody>
+      {% for name, description in ari_contract.items() %}<tr><td><code>{{ name }}</code></td><td>{{ description }}</td></tr>{% endfor %}
+    </tbody></table>
+    <form id="ari-test-form" class="btn-row">
+      <input id="ari-session-id" type="number" min="1" placeholder="Session ID" required>
+      <button class="btn btn-ghosted" type="submit">Test placeholder</button>
+    </form>
+    <div id="ari-result" class="hintline" role="status"></div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById("create-backup").onclick = async () => {
+  const res = await apiPost("/api/admin/backup", {});
+  if (res.ok) { toast(`Backup created: ${res.filename}`, "ok"); setTimeout(() => location.reload(), 700); }
+  else toast(res.error, "error");
+};
+document.querySelectorAll("[data-restore]").forEach(btn => btn.onclick = async () => {
+  if (!confirm(`Restore ${btn.dataset.restore}? The current database will be replaced.`)) return;
+  const res = await apiPost("/api/admin/restore", { filename: btn.dataset.restore });
+  if (res.ok) { toast(res.message, "ok"); setTimeout(() => location.reload(), 1000); }
+  else toast(res.error, "error");
+});
+
+document.getElementById("refresh-diagnostics").onclick = async () => {
+  const r = await fetch("/api/admin/diagnostics");
+  const res = await r.json();
+  if (!res.ok) { toast(res.error || "Diagnostics failed", "error"); return; }
+  const d = res.diagnostics;
+  document.getElementById("diag-gateway").textContent = d.gateway_reachable ? "Yes" : "No — check the local gateway";
+  document.getElementById("diag-database").textContent = d.database.integrity;
+  document.getElementById("diag-audit").textContent = d.audit_chain.ok ? "Valid" : `Broken at ID ${d.audit_chain.broken_id}`;
+  document.getElementById("diag-last-event").textContent = d.last_event_ts || "No events yet";
+  document.getElementById("diag-version").textContent = d.version.schema_version;
+  document.getElementById("diag-counts").textContent = `${d.counts.users} / ${d.counts.sessions} / ${d.counts.audit_entries}`;
+  toast("Diagnostics refreshed", "ok");
+};
+
+document.querySelectorAll("[data-config-key]").forEach(btn => btn.onclick = async () => {
+  const value = document.getElementById(`config-value-${btn.dataset.configIndex}`).value;
+  if (btn.dataset.secret === "1" && !value) { toast("Enter a replacement secret", "error"); return; }
+  const res = await apiPost("/api/admin/config", { key: btn.dataset.configKey, value, is_secret: btn.dataset.secret === "1" });
+  if (res.ok) toast("Setting saved", "ok"); else toast(res.error, "error");
+});
+document.getElementById("config-form").onsubmit = async e => {
+  e.preventDefault();
+  const res = await apiPost("/api/admin/config", {
+    key: document.getElementById("config-key").value.trim(),
+    value: document.getElementById("config-new-value").value,
+    is_secret: document.getElementById("config-secret").checked,
+  });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+};
+
+document.getElementById("verify-audit").onclick = async () => {
+  const r = await fetch("/api/admin/audit/verify");
+  const res = await r.json();
+  document.getElementById("audit-result").textContent = res.chain_valid ? "Audit chain valid — no tampering detected." : `Audit chain broken at ID ${res.broken_id}.`;
+};
+document.getElementById("ari-test-form").onsubmit = async e => {
+  e.preventDefault();
+  const res = await apiPost("/api/admin/ari/suggest", { session_id: parseInt(document.getElementById("ari-session-id").value), context: {} });
+  document.getElementById("ari-result").textContent = res.ok ? res.result.note : res.error;
+};
+</script>
+{% endblock %}

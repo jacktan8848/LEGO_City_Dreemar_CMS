@@ -9,6 +9,16 @@
   </div>
 </div>
 
+<div class="panel" style="margin-bottom:1.25rem">
+  <div class="panel-title">Report Tools <span class="badge">CMS learning score — not a TLR grade</span></div>
+  <div class="btn-row">
+    <a class="btn btn-primary" href="{{ url_for('report_export_csv', session_id=sess.id) }}" download>Export CSV</a>
+    <a class="btn btn-ghosted" href="{{ url_for('report_export_html', session_id=sess.id) }}" target="_blank" rel="noopener">Print / Save as PDF</a>
+    {% if can_edit_notes %}<button class="btn btn-ghosted" id="recompute-scores">Recompute scores</button>{% endif %}
+  </div>
+  <div id="recompute-result" class="hintline" role="status"></div>
+</div>
+
 <div class="grid grid-2col">
   <div>
     <div class="panel">
@@ -141,6 +151,8 @@
         <strong>{{ e.display_name or e.username or 'system' }}</strong>
         — {{ e.action.replace('_', ' ') }}
         {% if e.detail and not e.detail.startswith('{') %}<em>({{ e.detail }})</em>{% endif %}
+        {% if e.annotation %}<div class="annotation-text">Annotation: {{ e.annotation }}</div>{% endif %}
+        {% if can_edit_notes %}<button class="btn btn-sm btn-ghosted" data-annotate-event="{{ e.id }}" data-existing-annotation="{{ e.annotation or '' }}">Annotate event</button>{% endif %}
       </div>
       {% else %}
       <div class="muted">No events recorded.</div>
@@ -153,6 +165,19 @@
 {% block scripts %}
 {% if can_edit_notes %}
 <script>
+document.getElementById("recompute-scores").onclick = async () => {
+  const r = await fetch("/api/sessions/{{ sess.id }}/recompute_scores");
+  const res = await r.json();
+  document.getElementById("recompute-result").textContent = res.ok
+    ? `Deterministic replay: Red ${res.discrete_red}, Blue ${res.discrete_blue}. Live scores: Red ${res.live_red}, Blue ${res.live_blue}. Read-only check; live scores are not overwritten.`
+    : (res.error || "Recompute failed");
+};
+document.querySelectorAll("[data-annotate-event]").forEach(btn => btn.onclick = async () => {
+  const annotation = prompt("Add a review annotation for this event:", btn.dataset.existingAnnotation);
+  if (annotation === null || !annotation.trim()) return;
+  const res = await apiPost(`/api/events/${btn.dataset.annotateEvent}/annotation`, { annotation: annotation.trim() });
+  if (res.ok) location.reload(); else toast(res.error, "error");
+});
 document.getElementById("notes-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const res = await apiPost(`/api/sessions/{{ sess.id }}/notes`, {

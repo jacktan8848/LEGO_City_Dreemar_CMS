@@ -23,17 +23,37 @@
   <div class="panel">
     <div class="panel-title">Existing Users</div>
     <table class="table">
-      <thead><tr><th>Username</th><th>Display name</th><th>Role</th><th></th></tr></thead>
+      <thead><tr><th>Username</th><th>Display name</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
       <tbody>
         {% for u in users %}
-        <tr>
+        <tr class="{{ 'row-disabled' if u.is_disabled else '' }}">
           <td>{{ u.username }}</td>
           <td>{{ u.display_name }}</td>
-          <td><span class="badge role-badge-{{ u.role }}">{{ u.role.replace('_', ' ') }}</span></td>
+          <td>
+            {% if session.role == 'dreemar_admin' and u.username != 'ari' %}
+            <select class="role-select" data-user-id="{{ u.id }}" data-current="{{ u.role }}">
+              {% for r in db_roles %}
+              <option value="{{ r }}" {{ 'selected' if r == u.role else '' }}>{{ r.replace('_', ' ') }}</option>
+              {% endfor %}
+            </select>
+            {% else %}
+            <span class="badge role-badge-{{ u.role }}">{{ u.role.replace('_', ' ') }}</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if u.is_disabled %}<span class="badge badge-disabled">disabled</span>
+            {% else %}<span class="badge badge-active">active</span>{% endif %}
+          </td>
           <td class="actions">
+            <button class="btn btn-sm btn-ghosted" data-edit-name="{{ u.id }}" data-name="{{ u.username }}" data-display="{{ u.display_name or '' }}">Edit name</button>
             <button class="btn btn-sm btn-ghosted" data-reset-pw="{{ u.id }}" data-name="{{ u.username }}">Reset password</button>
-            {% if u.id != session.user_id %}
-            <button class="btn btn-sm btn-danger" data-delete-user="{{ u.id }}" data-name="{{ u.username }}">Delete</button>
+            {% if u.username != 'ari' and u.id != session.user_id %}
+              {% if u.is_disabled %}
+              <button class="btn btn-sm btn-ghosted" data-enable-user="{{ u.id }}" data-name="{{ u.username }}">Enable</button>
+              {% else %}
+              <button class="btn btn-sm btn-warn" data-disable-user="{{ u.id }}" data-name="{{ u.username }}">Disable</button>
+              {% endif %}
+              <button class="btn btn-sm btn-danger" data-delete-user="{{ u.id }}" data-name="{{ u.username }}">Delete</button>
             {% endif %}
           </td>
         </tr>
@@ -72,6 +92,41 @@ document.querySelectorAll("[data-reset-pw]").forEach(btn => {
     const res = await apiPost(`/api/users/${btn.dataset.resetPw}/password`, { password });
     if (res.ok) toast(`Password reset for ${btn.dataset.name}`, "ok");
     else toast(res.error, "error");
+  });
+});
+
+// CMS-003 停用 / 启用
+document.querySelectorAll("[data-disable-user]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    if (!confirm(`Disable account "${btn.dataset.name}"? It cannot log in until re-enabled.`)) return;
+    const res = await apiPost(`/api/users/${btn.dataset.disableUser}/disable`, { disabled: true });
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
+document.querySelectorAll("[data-enable-user]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const res = await apiPost(`/api/users/${btn.dataset.enableUser}/disable`, { disabled: false });
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
+
+// CMS-003 编辑显示名
+document.querySelectorAll("[data-edit-name]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const display_name = prompt(`Display name for "${btn.dataset.name}":`, btn.dataset.display || "");
+    if (display_name === null) return;
+    const res = await apiPost(`/api/users/${btn.dataset.editName}/profile`, { display_name });
+    if (res.ok) location.reload(); else toast(res.error, "error");
+  });
+});
+
+// CMS-003 管理员变更角色
+document.querySelectorAll(".role-select").forEach(sel => {
+  sel.addEventListener("change", async () => {
+    const original = sel.dataset.current;
+    const res = await apiPost(`/api/users/${sel.dataset.userId}/role`, { role: sel.value });
+    if (res.ok) { toast("Role updated", "ok"); location.reload(); }
+    else { toast(res.error, "error"); sel.value = original; }
   });
 });
 </script>

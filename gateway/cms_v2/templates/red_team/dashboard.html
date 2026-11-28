@@ -37,6 +37,12 @@
         <li>Raise the breach progress score to <strong>100</strong> before the session ends.</li>
         <li>Vary your methods — the Blue Team can patch and isolate systems, so adapt your approach.</li>
       </ul>
+      {% if briefing %}
+      <div class="panel-title" style="margin-top:1rem">Session-specific Briefing</div>
+      {% for field, label in [('objectives', 'Objectives'), ('sectors', 'Sectors'), ('phases', 'Phases'), ('constraints', 'Constraints'), ('tools', 'Tools'), ('progress', 'Progress')] %}
+      {% if briefing.payload.get(field) %}<div class="briefing-row"><strong>{{ label }}</strong><ul class="objectives">{% for item in briefing.payload[field] %}<li>{{ item }}</li>{% endfor %}</ul></div>{% endif %}
+      {% endfor %}
+      {% endif %}
     </div>
 
     <div class="panel">

@@ -221,6 +221,11 @@ em { font-style: normal; color: var(--text-dim); font-size: 0.85em; }
 .btn-row { display: flex; gap: 0.7rem; flex-wrap: wrap; align-items: center; margin-top: 0.6rem; }
 .btn-row:first-child { margin-top: 0; }
 .hintline { margin-top: 0.8rem; font-size: 0.82rem; color: var(--text-dim); }
+.annotation-text { margin-top: 0.35rem; padding: 0.35rem 0.5rem; background: var(--amber-soft); border-left: 3px solid var(--amber); font-size: 0.85rem; }
+.site-compromised { background: var(--red-soft); color: var(--red); }
+.site-under_attack { background: var(--amber-soft); color: var(--amber); }
+.site-secure { background: var(--green-soft); color: var(--green); }
+.panel input { max-width: 100%; }
 .checkline { display: block; margin-top: 0.7rem; font-size: 0.88rem; color: var(--text-dim); }
 
 /* ─── 表单 ───────────────────────────────────────────────────── */
@@ -619,4 +624,18 @@ li.online .online-dot {
 }
 .meta-grid .meta-cell { background: var(--bg-panel-2); border-radius: var(--radius-sm); padding: 0.6rem 0.75rem; }
 .meta-grid .meta-label { display: block; color: var(--text-dim); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.2rem; }
+
+/* ─── CMS-003 账号管理：停用状态与控件 ───────────────────────── */
+.row-disabled { opacity: 0.55; }
+.row-disabled td:first-child { text-decoration: line-through; }
+.badge-active { border-color: var(--green-border); color: var(--green); background: var(--green-soft); }
+.badge-disabled { border-color: var(--red-border); color: var(--red); background: var(--red-soft); }
+.btn-warn {
+  background: var(--amber-soft); color: var(--amber);
+  border: 1px solid var(--amber-border);
+}
+.btn-warn:hover:not(:disabled) { background: var(--amber); color: #1f1500; }
+.role-select { padding: 0.3rem 0.45rem; border-radius: var(--radius-sm); }
+.table .actions { white-space: nowrap; }
+.table .actions .btn { margin: 0.1rem 0.15rem; }
 

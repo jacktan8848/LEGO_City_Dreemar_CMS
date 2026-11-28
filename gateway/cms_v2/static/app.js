@@ -18,6 +18,15 @@ async function apiPost(url, data) {
   }
 }
 
+async function apiDelete(url) {
+  try {
+    const r = await fetch(url, { method: "DELETE" });
+    return await r.json();
+  } catch (e) {
+    return { ok: false, error: "network error — is the CMS server running?" };
+  }
+}
+
 /* ─── Toast + announcement banner ─────────────────────────────── */
 let toastTimer = null;
 function toast(msg, kind) {
@@ -207,6 +216,66 @@ function receiveChat(m) {
   }
 }
 
+/* ─── Direct messages: explicit recipient + private thread ────── */
+function directLine(m) {
+  const div = document.createElement("div");
+  div.className = "chat-msg";
+  const meta = document.createElement("span");
+  meta.className = "chat-meta";
+  const direction = m.from_id === CMS.user.id ? "You" : m.user;
+  meta.textContent = `${(m.ts || "").toString().slice(-8)} ${direction}: `;
+  div.appendChild(meta);
+  div.appendChild(document.createTextNode(m.message));
+  return div;
+}
+
+async function loadDirectThread() {
+  const peer = document.getElementById("direct-peer");
+  const log = document.getElementById("direct-log");
+  if (!peer || !log || !peer.value) return;
+  try {
+    const r = await fetch(`/api/sessions/${CMS.sessionId}/direct_messages/${peer.value}`);
+    const res = await r.json();
+    if (!res.ok) return;
+    log.replaceChildren();
+    res.messages.forEach(m => log.appendChild(directLine(m)));
+    log.scrollTop = log.scrollHeight;
+  } catch (e) { /* temporary disconnect: keep the existing conversation */ }
+}
+
+function initDirectMessages() {
+  const peer = document.getElementById("direct-peer");
+  const form = document.getElementById("direct-form");
+  if (!peer || !form) return;
+  const recipients = CMS.directRecipients || [];
+  peer.replaceChildren();
+  recipients.forEach(u => {
+    const option = document.createElement("option");
+    option.value = u.id;
+    option.textContent = `${u.name} (${u.role.replace(/_/g, " ")})`;
+    peer.appendChild(option);
+  });
+  peer.disabled = !recipients.length;
+  form.querySelectorAll("input, button").forEach(el => { el.disabled = !recipients.length; });
+  if (!recipients.length) {
+    const option = document.createElement("option");
+    option.textContent = "No recipients available";
+    peer.appendChild(option);
+    return;
+  }
+  peer.onchange = loadDirectThread;
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const input = document.getElementById("direct-input");
+    const res = await apiPost(`/api/sessions/${CMS.sessionId}/direct_message`, {
+      recipient_id: parseInt(peer.value), message: input.value.trim(),
+    });
+    if (res.ok) { input.value = ""; await loadDirectThread(); }
+    else toast(res.error, "error");
+  };
+  loadDirectThread();
+}
+
 /* ─── Presence, stats, patch indicator ────────────────────────── */
 function applyPresence(onlineIds) {
   const ids = new Set(onlineIds || []);
@@ -254,6 +323,7 @@ function showPatch(seconds) {
 function initDashboard() {
   if (!CMS.sessionId) return;
   initChat();
+  initDirectMessages();
 
   // Initial timer render: null limit -> "No time limit"; timed but not yet
   // started -> full limit; started -> remaining from the server.
@@ -286,6 +356,13 @@ function initDashboard() {
   socket.on("announcement", (d) => showAnnouncement(d.text, d.severity));
 
   socket.on("chat_message", receiveChat);
+
+  socket.on("direct_message", (d) => {
+    const peer = document.getElementById("direct-peer");
+    const peerId = d.from_id === CMS.user.id ? d.recipient_id : d.from_id;
+    if (peer && parseInt(peer.value) === peerId) loadDirectThread();
+    else toast(`Private message from ${d.user}`, "ok");
+  });
 
   socket.on("hint_sent", (d) => {
     const panel = document.getElementById("hint-panel");

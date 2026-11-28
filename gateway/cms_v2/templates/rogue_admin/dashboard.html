@@ -139,6 +139,19 @@
     </div>
 
     <div class="panel">
+      <div class="panel-title">Scheduled Instructions</div>
+      <form id="rogue-instruction-form" class="stack-form">
+        <input id="rogue-instruction-text" maxlength="500" placeholder="Instruction text" required>
+        <div class="btn-row">
+          <select id="rogue-instruction-team"><option value="global">All participants</option><option value="red">Red Team</option><option value="blue">Blue Team</option></select>
+          <label>Delay (seconds) <input id="rogue-instruction-delay" type="number" min="0" value="60" required></label>
+          <button class="btn btn-rogue" type="submit">Schedule</button>
+        </div>
+      </form>
+      <div id="rogue-instructions" class="feed"></div>
+    </div>
+
+    <div class="panel">
       <div class="panel-title">Activity Timeline</div>
       <div class="feed" id="event-feed"></div>
     </div>
@@ -210,6 +223,37 @@ if (CMS.sessionId) {
       if (!res.ok) toast(res.error, "error");
     });
   });
+
+  const loadRogueInstructions = async () => {
+    const r = await fetch(`/api/sessions/${CMS.sessionId}/instructions`);
+    const res = await r.json();
+    if (!res.ok) return;
+    const list = document.getElementById("rogue-instructions"); list.replaceChildren();
+    res.instructions.forEach(i => {
+      const row = document.createElement("div"); row.className = "feed-item";
+      row.textContent = `${i.run_at} · ${i.team} · ${i.text} · ${i.done ? "done / cancelled" : "pending"}`;
+      if (!i.done) {
+        const cancel = document.createElement("button"); cancel.className = "btn btn-sm btn-danger"; cancel.textContent = "Cancel";
+        cancel.onclick = async () => {
+          const result = await apiPost(`/api/instructions/${i.id}/cancel`, {});
+          if (result.ok) loadRogueInstructions(); else toast(result.error, "error");
+        };
+        row.appendChild(cancel);
+      }
+      list.appendChild(row);
+    });
+  };
+  document.getElementById("rogue-instruction-form").onsubmit = async e => {
+    e.preventDefault();
+    const res = await apiPost(`/api/sessions/${CMS.sessionId}/instructions`, {
+      text: document.getElementById("rogue-instruction-text").value.trim(),
+      team: document.getElementById("rogue-instruction-team").value,
+      delay_seconds: parseInt(document.getElementById("rogue-instruction-delay").value),
+    });
+    if (res.ok) { document.getElementById("rogue-instruction-text").value = ""; loadRogueInstructions(); }
+    else toast(res.error, "error");
+  };
+  loadRogueInstructions();
 
   document.getElementById("announce-form").addEventListener("submit", async (e) => {
     e.preventDefault();

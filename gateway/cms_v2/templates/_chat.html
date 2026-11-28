@@ -6,4 +6,12 @@
     <input id="chat-input" maxlength="500" placeholder="Type a message to your team…" autocomplete="off">
     <button class="btn btn-primary" type="submit">Send</button>
   </form>
+  <div class="panel-title" style="margin-top:1rem">Direct Message</div>
+  <label for="direct-peer">Recipient</label>
+  <select id="direct-peer" class="btn-block"></select>
+  <div class="chat-log" id="direct-log" aria-live="polite"></div>
+  <form id="direct-form" class="chat-form">
+    <input id="direct-input" maxlength="500" placeholder="Private message…" autocomplete="off" required>
+    <button class="btn btn-primary" type="submit">Send privately</button>
+  </form>
 </div>

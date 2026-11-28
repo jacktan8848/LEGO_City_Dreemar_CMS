@@ -4,6 +4,10 @@
 
 <h1>Platform Administration</h1>
 <p class="muted">Manage user accounts and review all sessions and history. You also have access to every Teacher page.</p>
+<div class="btn-row">
+  <a class="btn btn-primary" href="{{ url_for('admin_operations') }}">System Operations</a>
+  <a class="btn btn-ghosted" href="{{ url_for('teacher_operations') }}">Score Rules & Teaching Tools</a>
+</div>
 
 <div class="grid grid-2col">
   <div class="panel">
