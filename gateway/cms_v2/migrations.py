@@ -194,13 +194,13 @@ def m004_default_score_rules(conn):
         return
     # 与 app.py 既有玩法保持一致的默认规则（delta 带符号，team 为受益方）
     rules = [
-        ("attack_success", "red", 10, 0, "成功攻击默认加分"),
-        ("attack_blocked", "blue", 5, 0, "攻击被补丁拦截，蓝方加分"),
-        ("defence", "blue", 8, 0, "成功防守动作"),
-        ("passive_tick", "red", 1, 0, "活跃且未防守时的被动红分（间隔随难度）"),
-        ("teacher_adjust", "any", 0, 0, "教师手动改分（数值由调用方给定）"),
-        ("rogue_nudge", "any", 5, 0, "Rogue 有限分数微调（支持+5/破坏-5）"),
-        ("hint_issued", "red", 0, 0, "提示本身不扣分，仅计数（预算控制）"),
+        ("attack_success", "red", 10, 0, "Default points for a successful attack"),
+        ("attack_blocked", "blue", 5, 0, "Attack blocked by a patch; Blue Team points"),
+        ("defence", "blue", 8, 0, "Successful defence action"),
+        ("passive_tick", "red", 1, 0, "Passive Red Team points while an attack is active and undefended; interval varies by difficulty"),
+        ("teacher_adjust", "any", 0, 0, "Teacher score adjustment; values are supplied by the caller"),
+        ("rogue_nudge", "any", 5, 0, "Rogue limited score adjustment (+5 / sabotage -5)"),
+        ("hint_issued", "red", 0, 0, "Hints have no score penalty; they are counted for budget control"),
     ]
     for kind, team, delta, cooldown, note in rules:
         conn.execute(

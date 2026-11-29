@@ -202,9 +202,23 @@
 
 ---
 
+## 八之补、评审缺口补强登记（2026-11-28）
+
+外部代码评审指出的实现/证据不足已按以下方式补齐；均只在 `gateway/cms_v2/` 内实现，未改旧 `gateway/cms/` 与 `gateway/tlr_gateway.py`。
+
+| CMS-ID | 已补齐的实现 | 可重复证据与验收边界 |
+|---|---|---|
+| 011 | `difficulty_profiles` 三档独立行，教师可编辑；新会话、严重度、被动 tick 实际读取数据库，非法参数拒绝，修改留审计 | `19_difficulty_profiles.py`、`52_gap_remediation.py`；教师“Teaching Tools”三档表单 |
+| 046/047 | 逐攻防动作规则实时生效；状态、事件、实际增减分在 `BEGIN IMMEDIATE` 事务中同时入账；提示、教师调整、Rogue、tick 统一账本；逐事件 0–100 钳制确定性重放；reset 新纪元 | `37_editable_score_rules.py`、`52_gap_remediation.py`、`54_concurrent_mixed_writes.py`；复算保留旧账本且不改写实时状态 |
+| 063 | Windows CNG AES-256-GCM 认证加密，独立本地密钥文件/环境密钥，历史明文启动升级；数据库与 SQLite 在线备份均不含原文，错误密钥/篡改拒绝解密 | `46_service_config.py`、`52_gap_remediation.py`；另以独立 `cryptography` AESGCM 与 Windows CNG 双向互操作验证。保护边界为“仅数据库泄露”；部署目录和密钥 ACL 仍须现场配置 |
+| 064 | 仅真实 HTTP 成功推进最后成功消息时间；失败写可恢复错误；恢复保留历史并写解决时间；页面展示未解决告警与错误历史 | `47_diagnostics_view.py`、`52_gap_remediation.py`；本机 TLR HTTP 16/16 冒烟通过，学校真机联机仍按外部依赖验收 |
+| 066 | 10 学生+3 教职工真实 HTTP/Socket.IO 隔离身份、私聊隔离、实时同步、重连；13 身份并发混合写入；全站跳转主内容、导航/公告 live region、清晰焦点、对比度和表单名称 | `48_concurrency_a11y.py`、`54_concurrent_mixed_writes.py`、`browser_rehearsal_53.py`（两轮）、`55_browser_a11y.py`（真实 Chrome/axe，六页面 WCAG 2.1 A/AA 自动检查零违规）。**人工读屏、完整键盘旅程、实体 iPad 与学校现场仍为现场待验，不以 axe 自动检查冒充完整合规证明** |
+
+隔离测试数据库迁移版本已推进至 v11：新增 m009 难度/诊断元数据、m010 原子计分账本/计分纪元、m011 完整动作规则。本轮 `11–54` 的 41 个隔离功能回归脚本、13 身份并发混合写入、两轮 13 身份网络演练及六页面真实 Chrome 自动检查通过。早期 `01–10` 支持 `CMS_TEST_BASE` 指向隔离实例；点位服务测试也改为临时数据库。早期脚本原有失败仍打印 PASS/退出码恒 0 等问题已修正，非确定性 ARI 建议只记录，不冒充实测失败。`06_readme_12step_regression.py` 在本机真实 TLR HTTP 网关下通过 16/16（属本机 HTTP mock/集成冒烟，非学校真机 CT24）。
+
 ## 九、交付可追溯登记（合同 1D.6，需求→代码→测试→结果）
 
-> 全部 B 类 54 项已实现并通过离线自测（39 个测试脚本 `tests/11–50` 全绿；早期在线脚本 `tests/01–10` 在预置开发库账号后通过）。运行环境：Python 3.11 + Flask + SQLite + 本地 Socket.IO，全程气隙，无 Unity/网关/公网依赖。结果列 Pass 均有对应测试脚本客观证据。
+> 以下为初版交付登记；上述“评审缺口补强登记”及其实际测试结果为最新证据。运行环境：Python 3.11 + Flask + SQLite + 本地 Socket.IO，无 CDN/公有云依赖。模拟结果不能代替真实 Unity/TLR、人工无障碍或学校现场验收。
 
 | CMS-ID | 代码路径 | 测试脚本 | 结果 |
 |---|---|---|---|
@@ -218,7 +232,7 @@
 | 008/012/013 状态机/复位 | `session_state.py`；`app.py` `/status`/`/reset` | `16_state_machine_transitions.py`、`20_reset_keep_audit.py` | Pass |
 | 009 等候室守卫 | `app.py` `_guard_lobby` | `17_waiting_lobby_guard.py` | Pass |
 | 010 改派同步 | `app.py` `/assign` + Socket `team_reassigned` | `18_team_reallocation_sync.py`、`33` | Pass |
-| 011 难度 profile | `session_state.py` `DIFFICULTY_PROFILES` | `19_difficulty_profiles.py` | Pass |
+| 011 难度 profile | `difficulty_profiles`；`session_state.py`；`app.py` `/difficulty_profiles` | `19_difficulty_profiles.py`、`52_gap_remediation.py` | Pass（三档独立编辑与实际应用） |
 | 014 场景参数/5 点位 | `session_state.py` `validate_session_extensions`；`AR_SITE_IDS` | `21_scenario_parameters.py` | Pass |
 | 015 会话模板 | `database.py` `session_templates`；`app.py` `/api/templates` | `22_session_templates.py` | Pass |
 | 016 任务简报 | `database.py` `mission_briefings`；`app.py` `/briefing` | `23_red_briefing.py` | Pass |
@@ -234,7 +248,7 @@
 | 037/038 频道隔离 | `app.py` `on_join`(leave 旧房间)/`on_chat`；m008 | `33_chat_channel_isolation.py` | Pass |
 | 039 个人私聊 | `database.py` `direct_messages`；`app.py` `/direct_message` | `34_direct_message.py` | Pass |
 | 041 通信历史/保留 | `database.py` `chat_history`；`app.py` `/chat_history` | `36_message_history_retention.py` | Pass |
-| 046/047 规则表/复算/tick | `scoring_service.py`；`app.py` `/score_rules`/`/recompute_scores` | `37_editable_score_rules.py` | Pass |
+| 046/047 规则表/复算/tick | `scoring_service.py`；`score_ledger`；逐动作规则；`app.py` `/score_rules`/`/recompute_scores` | `37_editable_score_rules.py`、`52_gap_remediation.py`、`54_concurrent_mixed_writes.py` | Pass（含全事件账本、原子并发与复位纪元） |
 | 048/049 终局/分数标签 | `app.py` `end_session`(蓝胜公告)；`reporting.py` SCORE_LABEL | `38_win_breach_outcome.py` | Pass |
 | 050 实时同步 | `app.py` Socket emit_* | `39_realtime_sync.py`、`03_socketio_events.py` | Pass |
 | 055 五段计时 | `five_stage.py`；`app.py` `/five_stage` | `40_five_stage_timer.py` | Pass |
@@ -243,17 +257,18 @@
 | 060 气隙自托管 | 全栈；本地 socket.io 资产 | `43_airgap_startup.py` | Pass |
 | 061 备份/恢复 | `system_service.py`；`app.py` `/admin/backup|restore` | `44_backup_restore.py` | Pass |
 | 062 不可篡改审计 | `database.py` `write_audit`/`verify_audit_chain`；`app.py` `/audit/*` | `45_immutable_audit.py` | Pass |
-| 063 统一配置 | `app.py` `/admin/config`；`database.py` `app_config` | `46_service_config.py` | Pass |
-| 064 诊断视图 | `system_service.py` `diagnostics`；`app.py` `/admin/diagnostics` | `47_diagnostics_view.py` | Pass |
+| 063 统一配置 | `secret_store.py`；`app.py` `/admin/config`；`database.py` `app_config` | `46_service_config.py`、`52_gap_remediation.py` + 独立 AES-GCM 互操作 | Pass（Windows CNG 认证密文；密钥 ACL 部署待验） |
+| 064 诊断视图 | `system_service.py` `diagnostics`；`gateway_client.py`；`system_errors` | `47_diagnostics_view.py`、`52_gap_remediation.py` | Pass（真实成功时间与恢复错误、本机 TLR HTTP 冒烟；学校真机联机待验） |
 | 065 操作手册 | `docs/CMS_v2操作员手册.md` | 文档评审 | Pass |
-| 066 并发/无障碍 | 10 学生+3 教职工并发 | `48_concurrency_a11y.py` | Pass（并发）；可读性需现场确认(CT20) |
+| 066 并发/无障碍 | 10 学生+3 教职工真实 HTTP/Socket.IO；原子账本；全站无障碍样式与语义 | `48_concurrency_a11y.py`、`54_concurrent_mixed_writes.py`、`browser_rehearsal_53.py`、`55_browser_a11y.py` | Pass（本机并发、两轮同步、六页 axe）；人工读屏/实体 iPad/现场验收待验(CT20) |
 | 067 原创性/许可 | `docs/CMS_原创性与第三方许可登记.md` | `49_provenance_licence.py` | Pass |
 | 068 ARI 占位 | `system_service.py` `AriAdapterPlaceholder`；`docs/CMS_ARI未来接口占位说明.md` | `50_ari_placeholder.py` | Pass（无 live ARI，占位+文档） |
 
 ### 迁移版本登记
-版本化迁移已推进至 **v8**（`migrations._STEPS`）：m001 地基表 → m002 审计/加列 → m003 默认配置 → m004 默认计分规则 → m005 凭证令牌 → m006 会话补丁覆盖 → m007 目标可用性 → m008 私聊频道重建。全新库与旧库升级路径均由 `11/12` 测试覆盖。
+版本化迁移已推进至 **v11**（`migrations._STEPS`）：m001 地基表 → m002 审计/加列 → m003 默认配置 → m004 默认计分规则 → m005 凭证令牌 → m006 会话补丁覆盖 → m007 目标可用性 → m008 私聊频道重建 → m009 难度/诊断元数据 → m010 原子计分账本 → m011 完整动作规则。全新库与旧库升级路径由 `11/12` 及本轮 `52` 测试覆盖；启动时自动执行，不需要提交开发数据库。
 
 ### 说明
 - 所有 mock 输入（10 点位健康、canonical 事件、并发症）均显式标注 `origin=mock`，未冒充实测（1D.5）。
 - CMS-058 因气隙环境无 reportlab，按合同 "PDF and/or CSV" 交付 CSV + 打印优化 HTML 兜底；如需原生 PDF，离线预装 reportlab 后可平滑扩展。
 - A 类 17 项（Unity/TLR 联动）不在本次范围，另立计划。
+- **2026-11-28 A 类后续证据**：权威状态/适配器/恢复与 TV1 服务已完成 CMS 侧专项测试 `56–58` 及 `simulator_replay.py`，逐条可追溯结果见 `docs/交接_A类功能开发现状与实施计划.md` 第十一节与 `docs/CMS_合同范围基线与需求跟踪矩阵.md` 的 A 类增补。Unity DemoScene 接入与真实 TLR/iPad/学校现场仍为待验边界，不能据 B 类全绿推定 A 类端到端完成。

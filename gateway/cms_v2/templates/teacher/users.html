@@ -95,7 +95,7 @@ document.querySelectorAll("[data-reset-pw]").forEach(btn => {
   });
 });
 
-// CMS-003 停用 / 启用
+// CMS-003 disable / enable
 document.querySelectorAll("[data-disable-user]").forEach(btn => {
   btn.addEventListener("click", async () => {
     if (!confirm(`Disable account "${btn.dataset.name}"? It cannot log in until re-enabled.`)) return;
@@ -110,7 +110,7 @@ document.querySelectorAll("[data-enable-user]").forEach(btn => {
   });
 });
 
-// CMS-003 编辑显示名
+// CMS-003 edit display name
 document.querySelectorAll("[data-edit-name]").forEach(btn => {
   btn.addEventListener("click", async () => {
     const display_name = prompt(`Display name for "${btn.dataset.name}":`, btn.dataset.display || "");
@@ -120,7 +120,7 @@ document.querySelectorAll("[data-edit-name]").forEach(btn => {
   });
 });
 
-// CMS-003 管理员变更角色
+// CMS-003 administrator role changes
 document.querySelectorAll(".role-select").forEach(sel => {
   sel.addEventListener("change", async () => {
     const original = sel.dataset.current;
