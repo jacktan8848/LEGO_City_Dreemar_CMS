@@ -147,9 +147,11 @@ def _persist_upload(original_filename, raw_bytes, data, meta, user):
     _ensure_dir()
     stored_name = _stored_filename(original_filename, digest)
     target = PLACEMENT_DIR / stored_name
-    # Guard against an improbable name collision.
-    if target.exists():
-        stored_name = f"{Path(stored_name).stem}_{int(time.time())}.json"
+    # Same-second uploads and a previous interrupted run must never overwrite a file.
+    collision = 0
+    while target.exists():
+        collision += 1
+        stored_name = f"{Path(stored_name).stem}_{time.time_ns()}_{collision}.json"
         target = PLACEMENT_DIR / stored_name
     target.write_bytes(raw_bytes)
 

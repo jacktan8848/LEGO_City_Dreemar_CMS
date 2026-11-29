@@ -152,6 +152,17 @@
     </div>
 
     <div class="panel">
+      <div class="panel-title">Manual TV1 News <span class="badge">TV1</span></div>
+      <form id="rogue-tv1-form" class="stack-form">
+        <label for="rogue-tv1-clip">Power / Water news clip</label>
+        <select id="rogue-tv1-clip">{% for clip in tv1_catalog %}<option value="{{ clip.scenario }}:{{ clip.globalLevel }}" {{ 'disabled' if not clip.available }}>{{ clip.mediaId }} · {{ clip.mediaFile }}{{ ' · media pending' if not clip.available }}</option>{% endfor %}</select>
+        <div class="btn-row"><button class="btn btn-rogue" type="submit">Queue TV1 news</button><button class="btn btn-danger" id="rogue-tv1-stop" type="button">Stop current news</button></div>
+      </form>
+      <p class="hintline">News and site VFX start independently; neither waits for the other. Missing media is reported and does not block effects.</p>
+      <div id="rogue-tv1-status" class="hintline" role="status" aria-live="polite"></div>
+    </div>
+
+    <div class="panel">
       <div class="panel-title">Activity Timeline</div>
       <div class="feed" id="event-feed"></div>
     </div>
@@ -254,6 +265,19 @@ if (CMS.sessionId) {
     else toast(res.error, "error");
   };
   loadRogueInstructions();
+
+  document.getElementById("rogue-tv1-form").onsubmit = async e => {
+    e.preventDefault();
+    const [scenario, level] = document.getElementById("rogue-tv1-clip").value.split(":");
+    const res = await apiPost(`/api/sessions/${CMS.sessionId}/tv1/manual`, {scenario, level: Number(level)});
+    document.getElementById("rogue-tv1-status").textContent = res.ok
+      ? `Queued ${res.cue.mediaId}: ${res.cue.headline}. Independent of AR effects.`
+      : `News not queued: ${res.error}`;
+  };
+  document.getElementById("rogue-tv1-stop").onclick = async () => {
+    const res = await apiPost(`/api/sessions/${CMS.sessionId}/tv1/stop`, {reason: "Rogue manual stop"});
+    document.getElementById("rogue-tv1-status").textContent = res.ok ? "Current TV1 news stopped; site effects are unchanged." : res.error;
+  };
 
   document.getElementById("announce-form").addEventListener("submit", async (e) => {
     e.preventDefault();

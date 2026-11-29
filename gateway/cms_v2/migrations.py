@@ -390,6 +390,156 @@ def m011_complete_action_rules(conn):
     )
 
 
+def m012_authoritative_incident_state(conn):
+    """CMS-044/053/054：持久权威场景、带序号的输入事件和教师安全锁。
+
+    scenario 采用 POWER / WATER 的短规范值；适配器负责映射合同中的
+    POWER_STATION_ATTACK / WATER_ATTACK。每条已处理事件都保留来源与接收
+    序号，不能用 incident_events 的插入先后替代权威版本判断。
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS authoritative_scenarios (
+            session_id INTEGER NOT NULL REFERENCES sessions(id),
+            scenario TEXT NOT NULL CHECK(scenario IN ('POWER','WATER')),
+            level INTEGER NOT NULL DEFAULT 0 CHECK(level BETWEEN 0 AND 5),
+            version INTEGER NOT NULL DEFAULT 0,
+            epoch INTEGER NOT NULL DEFAULT 0,
+            last_event_id TEXT,
+            last_event_time TEXT,
+            last_source TEXT,
+            origin TEXT NOT NULL DEFAULT 'manual' CHECK(origin IN ('mock','live','manual')),
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(session_id, scenario, epoch)
+        );
+
+        CREATE TABLE IF NOT EXISTS incident_event_receipts (
+            event_id TEXT PRIMARY KEY,
+            request_hash TEXT NOT NULL,
+            session_id INTEGER NOT NULL REFERENCES sessions(id),
+            scenario TEXT NOT NULL CHECK(scenario IN ('POWER','WATER')),
+            action TEXT NOT NULL,
+            level INTEGER CHECK(level BETWEEN 0 AND 5),
+            event_time TEXT NOT NULL,
+            received_order INTEGER NOT NULL UNIQUE,
+            source TEXT NOT NULL,
+            actor_id INTEGER,
+            metadata TEXT NOT NULL DEFAULT '{}',
+            origin TEXT NOT NULL CHECK(origin IN ('mock','live','manual')),
+            outcome TEXT NOT NULL CHECK(outcome IN
+                ('applied','duplicate','ignored_stale','ignored_level',
+                 'rejected_lock','rejected_session')),
+            outcome_reason TEXT,
+            applied_version INTEGER,
+            epoch INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_incident_receipt_order
+            ON incident_event_receipts(received_order);
+        CREATE INDEX IF NOT EXISTS idx_incident_receipts_session
+            ON incident_event_receipts(session_id, epoch, received_order);
+
+        CREATE TABLE IF NOT EXISTS teacher_overrides (
+            session_id INTEGER NOT NULL REFERENCES sessions(id),
+            scenario TEXT NOT NULL CHECK(scenario IN ('POWER','WATER')),
+            epoch INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+            level INTEGER NOT NULL DEFAULT 0 CHECK(level BETWEEN 0 AND 5),
+            reason TEXT NOT NULL,
+            actor_id INTEGER,
+            actor_name TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            released_at DATETIME,
+            released_by INTEGER,
+            PRIMARY KEY(session_id, scenario, epoch)
+        );
+        CREATE INDEX IF NOT EXISTS idx_teacher_override_active
+            ON teacher_overrides(session_id, scenario, epoch, active);
+
+        CREATE TABLE IF NOT EXISTS sync_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel TEXT NOT NULL,
+            session_id INTEGER NOT NULL REFERENCES sessions(id),
+            scenario TEXT NOT NULL,
+            epoch INTEGER NOT NULL DEFAULT 0,
+            authority_version INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','sent','failed','superseded')),
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            sent_at DATETIME,
+            UNIQUE(channel,session_id,scenario,epoch,authority_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending
+            ON sync_outbox(channel,status,session_id,id);
+        """
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO app_config (key,value,value_type,is_secret)
+           VALUES ('defence_deescalation_policy','clear','str',0)"""
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO app_config (key,value,value_type,is_secret)
+           VALUES ('defence_deescalation_levels','2','int',0)"""
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO app_config (key,value,value_type,is_secret)
+           VALUES ('locked_incident_policy','reject','str',0)"""
+    )
+
+
+def m013_authority_sequence_and_override(conn):
+    """补充可选来源序号与覆盖类型；不改写既有事件和审计证据。"""
+    _add_column(conn, "authoritative_scenarios", "last_sequence", "INTEGER")
+    _add_column(conn, "teacher_overrides", "override_kind",
+                "TEXT NOT NULL DEFAULT 'lock' CHECK(override_kind IN ('lock','pause'))")
+
+
+def m014_tv1_persistent_broadcast_queue(conn):
+    """TV1 是唯一新闻频道，不是事故点位；持久 cue 与设备确认分离。"""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS tv1_broadcast_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cue_id TEXT NOT NULL UNIQUE,
+            session_id INTEGER NOT NULL REFERENCES sessions(id),
+            epoch INTEGER NOT NULL,
+            channel TEXT NOT NULL DEFAULT 'TV1' CHECK(channel='TV1'),
+            scenario TEXT NOT NULL CHECK(scenario IN ('POWER','WATER')),
+            global_level INTEGER NOT NULL CHECK(global_level BETWEEN 1 AND 5),
+            site_id TEXT NOT NULL,
+            media_id TEXT NOT NULL,
+            media_file TEXT NOT NULL,
+            headline TEXT NOT NULL,
+            event_id TEXT,
+            source TEXT NOT NULL,
+            origin TEXT NOT NULL CHECK(origin IN ('mock','live','manual')),
+            priority INTEGER NOT NULL DEFAULT 40,
+            sequence INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued'
+                CHECK(status IN ('queued','playing','stopped')),
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            started_at DATETIME,
+            stopped_at DATETIME,
+            stop_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_tv1_session_order
+            ON tv1_broadcast_queue(session_id,epoch,status,priority,sequence);
+        CREATE TABLE IF NOT EXISTS tv1_delivery_receipts (
+            cue_id TEXT NOT NULL REFERENCES tv1_broadcast_queue(cue_id),
+            device_id TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('presented','completed')),
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(cue_id,device_id,status)
+        );
+        """
+    )
+
+
 # 注册表：版本号必须唯一且递增
 _STEPS = [
     (1, "foundation_tables", m001_foundation_tables),
@@ -403,6 +553,9 @@ _STEPS = [
     (9, "difficulty_and_diagnostic_records", m009_difficulty_and_diagnostic_records),
     (10, "atomic_score_ledger", m010_atomic_score_ledger),
     (11, "complete_action_rules", m011_complete_action_rules),
+    (12, "authoritative_incident_state", m012_authoritative_incident_state),
+    (13, "authority_sequence_and_override", m013_authority_sequence_and_override),
+    (14, "tv1_persistent_broadcast_queue", m014_tv1_persistent_broadcast_queue),
 ]
 
 

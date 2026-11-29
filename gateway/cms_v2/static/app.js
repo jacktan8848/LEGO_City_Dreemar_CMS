@@ -1,6 +1,7 @@
 /* Dreemar CMS — shared client utilities (no external dependencies) */
 
 const CMS = window.CMS || {};
+window.CMS = CMS;
 let socket = null;
 let activeChannel = null;
 
@@ -274,6 +275,74 @@ function initDirectMessages() {
     else toast(res.error, "error");
   };
   loadDirectThread();
+}
+
+/* ─── Communication history: the API enforces the same role privacy ── */
+let communicationHistory = [];
+let communicationHistorySessionId = null;
+function communicationHistorySession() {
+  const selector = document.getElementById("history-session");
+  const dialog = document.getElementById("communication-history");
+  return parseInt(selector?.value || CMS.sessionId || dialog?.dataset.sessionId, 10) || null;
+}
+async function loadCommunicationHistory() {
+  const status = document.getElementById("history-status");
+  const sessionId = communicationHistorySession();
+  communicationHistory = [];
+  communicationHistorySessionId = sessionId;
+  if (!sessionId) { if (status) status.textContent = "Create or select a session first."; return; }
+  if (status) status.textContent = "Loading authorised history…";
+  try {
+    const r = await fetch(`/api/sessions/${sessionId}/chat_history`);
+    const res = await r.json();
+    if (!res.ok) { if (status) status.textContent = res.error; return; }
+    communicationHistory = res.messages || [];
+    const rows = document.getElementById("history-rows");
+    if (!rows) return;
+    rows.replaceChildren();
+    communicationHistory.forEach(m => {
+      const row = document.createElement("tr");
+      [m.ts, m.channel, m.user, m.recipient_name || (m.channel === "global" ? "All" : CHANNEL_LABELS[m.channel] || m.channel),
+       m.delivery_status, m.message].forEach(value => {
+        const cell = document.createElement("td"); cell.textContent = value || ""; row.appendChild(cell);
+      });
+      rows.appendChild(row);
+    });
+    if (!communicationHistory.length) rows.innerHTML = '<tr><td colspan="6">No messages.</td></tr>';
+    if (status) status.textContent = `${communicationHistory.length} visible messages. Other users' private messages are excluded by the server.`;
+  } catch (e) { if (status) status.textContent = "History temporarily unavailable; no data was changed."; }
+}
+
+function csvCell(value) {
+  let text = String(value == null ? "" : value);
+  // Preserve CSV data without allowing spreadsheet formula execution.
+  if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+function exportCommunicationHistory() {
+  if (!communicationHistory.length) { toast("No authorised history to export", "warn"); return; }
+  const lines = [["Time", "Channel", "From", "Recipient", "Delivery", "Message"].map(csvCell).join(",")];
+  communicationHistory.forEach(m => lines.push([m.ts, m.channel, m.user, m.recipient_name || "", m.delivery_status, m.message].map(csvCell).join(",")));
+  const blob = new Blob(["﻿" + lines.join("\r\n")], {type: "text/csv;charset=utf-8"});
+  const link = document.createElement("a"); link.href = URL.createObjectURL(blob);
+  link.download = `session_${communicationHistorySessionId}_communication_history.csv`; link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+function initCommunicationHistory() {
+  const dialog = document.getElementById("communication-history");
+  if (!dialog) return;
+  const openButton = document.getElementById("communication-history-open");
+  if (!openButton) return;
+  openButton.onclick = () => {
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    loadCommunicationHistory();
+  };
+  document.getElementById("history-close").onclick = () => {
+    if (typeof dialog.close === "function") dialog.close(); else dialog.removeAttribute("open");
+  };
+  document.getElementById("history-refresh").onclick = loadCommunicationHistory;
+  document.getElementById("history-export").onclick = exportCommunicationHistory;
 }
 
 /* ─── Presence, stats, patch indicator ────────────────────────── */

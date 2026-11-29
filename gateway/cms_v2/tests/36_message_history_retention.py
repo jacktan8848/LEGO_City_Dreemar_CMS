@@ -38,6 +38,11 @@ check(fails, "041 历史回显投递状态",
 dm = [m for m in hist_t if m["channel"] == "direct"]
 check(fails, "041 私聊历史回显收件人名",
       any(m["recipient_id"] == red_id for m in dm))
+check(fails, "041 非本会话学生不能读取历史",
+      red.get(f"/api/sessions/{sid + 999}/chat_history").status_code == 404)
+other = teacher.post("/api/sessions", json={"name": "Other private session"}).get_json()["session_id"]
+db.save_chat(other, teacher_id, "global", "not this student's session")
+check(fails, "041 登录但未加入会话的学生禁止读取", red.get(f"/api/sessions/{other}/chat_history").status_code == 403)
 
 # ── 学生历史授权：red 只见 global/red 与自己相关私聊 ─────────────
 hist_r = red.get(f"/api/sessions/{sid}/chat_history").get_json()["messages"]
@@ -61,6 +66,15 @@ hist_rg = rogue.get(f"/api/sessions/{sid}/chat_history").get_json()["messages"]
 check(fails, "041 rogue 可读全量历史",
       any(m["channel"] == "teacher_private" for m in hist_rg))
 
+# 所有角色入口有当前会话上下文；没有历史按钮的页面也不应初始化报错。
+for client, path in ((teacher, f"/teacher?session_id={sid}"), (red, "/red"), (blue, "/blue"),
+                     (rogue, f"/rogue?session_id={sid}")):
+    page = client.get(path)
+    check(fails, f"041 历史上下文 {path}", page.status_code == 200 and
+          f'data-session-id="{sid}"'.encode() in page.data)
+check(fails, "041 无历史入口安全初始化", "if (!openButton) return;" in Path(
+    Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8"))
+
 # ── 保留策略删除：管理员按会话清理，留痕，账号与审计保留 ─────────
 r = admin.post("/api/admin/retention", json={"session_id": sid})
 check(fails, "041 管理员保留删除成功", r.status_code == 200 and r.get_json()["ok"])
@@ -75,6 +89,11 @@ conn.close()
 check(fails, "041 保留删除写 data_retention_log", len(log) >= 1)
 check(fails, "041 保留删除写审计",
       any(a["action"] == "training_records_delete" for a in db.list_audit(1000)))
+conn = db.connect()
+check(fails, "041 会话 TV1 队列也随训练记录删除", conn.execute(
+    "SELECT COUNT(*) n FROM tv1_broadcast_queue WHERE session_id=?", (sid,)).fetchone()["n"] == 0)
+conn.close()
+check(fails, "041 未知会话清理拒绝", admin.post("/api/admin/retention", json={"session_id": 999999}).status_code == 400)
 # 账号保留（非训练数据）
 check(fails, "041 删除保留账号与审计（仅清训练数据）",
       db.get_user(red_id) is not None and

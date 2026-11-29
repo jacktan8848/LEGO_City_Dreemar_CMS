@@ -642,3 +642,16 @@ li.online .online-dot {
 .table .actions { white-space: nowrap; }
 .table .actions .btn { margin: 0.1rem 0.15rem; }
 
+/* 新 UI 沿用现有主题；故障与状态用文字和边框，不只靠颜色。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+.gateway-outage { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; border-width: 2px; }
+.gateway-outage[hidden] { display: none; }
+.history-detail { background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.8rem; box-shadow: var(--shadow-lg); width: min(980px, 94vw); }
+.history-detail::backdrop { background: rgba(15, 23, 42, 0.35); }
+.history-scroll { max-height: 55vh; overflow: auto; }
+.muted { overflow-wrap: anywhere; }
+.panel input[type="checkbox"] { width: auto; }
+.history-scroll .table td { overflow-wrap: anywhere; }
+

@@ -23,7 +23,7 @@ blue.post("/api/defence", json={"action": "strengthen_firewall", "session_id": s
 # 写一条 canonical 事件（含 level/override/error/origin）用于时间线维度
 db.record_incident_event(
     event_id="rep-1", session_id=sid, scenario="POWER_STATION_ATTACK",
-    action="SET_LEVEL", level=4, event_time="2026-11-28T01:00:00Z",
+    action="SET_LEVEL", level=4, event_time=appmod.authority.iso_utc(appmod.authority.utc_now()),
     source="simulator", actor_id=red_id,
     metadata={"site": "P1", "override": False, "error": None}, origin="mock")
 
@@ -48,7 +48,7 @@ check(fails, "056 进行中会话 outcome=IN_PROGRESS",
 # ── CMS-057 时间线维度补全 level/override/error/origin ───────────
 tl = rep["timeline"]
 check(fails, "057 时间线含 canonical 事件", len(tl) >= 1)
-e0 = tl[0]
+e0 = next(row for row in tl if row["event_id"] == "rep-1")
 for dim in ("level", "origin", "override", "error", "source", "scenario"):
     check(fails, f"057 时间线含维度 {dim}", dim in e0)
 check(fails, "057 时间线 level=4 且 origin=mock",

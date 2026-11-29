@@ -18,7 +18,7 @@ teacher.post(f"/api/sessions/{sid}/status", json={"status": "active"})
 red.post("/api/attack", json={"action": "network_breach", "session_id": sid})
 db.record_incident_event(
     event_id="exp-1", session_id=sid, scenario="WATER_ATTACK",
-    action="SET_LEVEL", level=2, event_time="2026-11-28T01:00:00Z",
+    action="SET_LEVEL", level=2, event_time=appmod.authority.iso_utc(appmod.authority.utc_now()),
     source="simulator", actor_id=red_id, metadata={"site": "W1"}, origin="mock")
 
 # ── CSV 导出：内容类型、附件文件名、UTF-8 BOM、含概要/时间线/建议 ────

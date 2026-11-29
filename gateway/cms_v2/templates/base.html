@@ -42,8 +42,24 @@
   {% block content %}{% endblock %}
 </main>
 
+{% if session.get('user_id') %}
+<dialog id="communication-history" class="history-detail" aria-labelledby="history-title"
+        data-session-id="{{ history_session_id or '' }}">
+  <h2 id="history-title">Communication History</h2>
+  <p class="hintline">Only channels and private messages visible to your current role are shown and exported. Delivery status is recorded locally.</p>
+  {% if history_sessions %}
+  <label for="history-session">Session</label>
+  <select id="history-session">{% for s in history_sessions %}<option value="{{ s.id }}">#{{ s.id }} · {{ s.name }} · {{ s.status }}</option>{% endfor %}</select>
+  {% endif %}
+  <div class="btn-row"><button class="btn btn-sm btn-primary" id="history-refresh" type="button">Refresh</button><button class="btn btn-sm" id="history-export" type="button">Export visible history (CSV)</button><button class="btn btn-sm" id="history-close" type="button">Close</button></div>
+  <div id="history-status" class="hintline" role="status"></div>
+  <div class="history-scroll"><table class="table"><thead><tr><th>Time</th><th>Channel</th><th>From</th><th>Recipient</th><th>Delivery</th><th>Message</th></tr></thead><tbody id="history-rows"><tr><td colspan="6">No messages.</td></tr></tbody></table></div>
+</dialog>
+{% endif %}
+
 <script src="{{ url_for('static', filename='socketio.min.js') }}"></script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
+<script>initCommunicationHistory();</script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

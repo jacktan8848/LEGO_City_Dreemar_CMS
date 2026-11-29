@@ -11,6 +11,7 @@ import database as db
 import placement_service as ps
 
 db.DB_PATH = Path(tempfile.mkdtemp(prefix="cms_placement07_")) / "cms.db"
+ps.PLACEMENT_DIR = Path(tempfile.mkdtemp(prefix="cms_placement07_files_"))
 db.init_db()
 
 # A valid marker-relative placement shaped like Unity L5PlacementExport.

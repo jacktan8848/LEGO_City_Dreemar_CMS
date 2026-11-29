@@ -71,6 +71,17 @@
           </label>
         </div>
         <div class="btn-row">
+          <label>Attack frequency
+            <select id="new-session-frequency"><option value="">Not configured</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+          </label>
+          <label>Attack strength
+            <select id="new-session-strength"><option value="">Not configured</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+          </label>
+          <label>Complications
+            <select id="new-session-complication"><option value="manual">Manual</option><option value="storm">Storm</option><option value="network_outage">Network outage</option><option value="traffic">Traffic</option><option value="emergency">Emergency</option></select>
+          </label>
+        </div>
+        <div class="btn-row">
           <label>Planned Red
             <input id="new-session-planned-red" type="number" min="0" max="50" placeholder="0">
           </label>
@@ -215,8 +226,34 @@
             {% endfor %}
           </select>
         </label>
-        <button class="btn btn-primary" id="apply-params">Apply</button>
+        <button class="btn btn-primary" id="apply-params">Save parameters</button>
       </div>
+      <div class="btn-row">
+        <label>Time limit <input id="param-timelimit" type="number" min="1" max="600" placeholder="none"
+               value="{{ selected.time_limit_minutes if selected.time_limit_minutes is not none }}"> min</label>
+        <label>Patch duration <input id="param-patch-duration" type="number" min="1" max="3600" required
+               value="{{ selected.patch_duration_seconds or 30 }}"> s</label>
+        <label>Attack frequency <select id="param-frequency">
+          <option value="">Not configured</option>
+          {% for value in ('low', 'medium', 'high') %}<option value="{{ value }}" {{ 'selected' if selected.attack_frequency == value }}>{{ value|title }}</option>{% endfor %}
+        </select></label>
+        <label>Attack strength <select id="param-strength">
+          <option value="">Not configured</option>
+          {% for value in ('low', 'medium', 'high') %}<option value="{{ value }}" {{ 'selected' if selected.attack_strength == value }}>{{ value|title }}</option>{% endfor %}
+        </select></label>
+        <label>Complications <select id="param-complication">
+          {% for value in ('manual', 'storm', 'network_outage', 'traffic', 'emergency') %}<option value="{{ value }}" {{ 'selected' if (selected.complication_trigger or 'manual') == value }}>{{ value.replace('_', ' ')|title }}</option>{% endfor %}
+        </select></label>
+        <label>On timer expiry <select id="param-expiry">
+          {% for value, label in (('end', 'End session'), ('freeze', 'Auto-pause'), ('continue', 'Keep running')) %}<option value="{{ value }}" {{ 'selected' if selected.expiry_rule == value }}>{{ label }}</option>{% endfor %}
+        </select></label>
+      </div>
+      <p class="hintline">Attack parameters and complications apply to authorised simulator behaviour. Ten AR sites remain available regardless of the cyber-target cap.</p>
+      <div class="btn-row">
+        <button class="btn btn-warn" id="apply-difficulty-profile" type="button">Apply selected difficulty profile</button>
+        <span class="hintline">Replaces targets, tools, security, recovery and hint budget with the selected saved profile; the change is audited.</span>
+      </div>
+      <div id="params-result" class="hintline" role="status"></div>
     </div>
 
     <div class="panel">
@@ -299,6 +336,9 @@ document.getElementById("create-session-form").addEventListener("submit", async 
     planned_red: pr === "" ? null : parseInt(pr),
     planned_blue: pb === "" ? null : parseInt(pb),
     expiry_rule: document.getElementById("new-session-expiry").value,
+    attack_frequency: document.getElementById("new-session-frequency").value,
+    attack_strength: document.getElementById("new-session-strength").value,
+    complication_trigger: document.getElementById("new-session-complication").value,
   });
   if (res.ok) location.href = `/teacher/sessions?session_id=${res.session_id}`;
   else toast(res.detail || res.error, "error");
@@ -340,8 +380,26 @@ document.getElementById("apply-params").onclick = async () => {
     recovery_speed: parseInt(document.getElementById("param-recovery").value),
     hint_budget: hb === "" ? null : parseInt(hb),
     ari_level: parseInt(document.getElementById("param-ari").value),
+    time_limit_minutes: document.getElementById("param-timelimit").value.trim(),
+    patch_duration_seconds: parseInt(document.getElementById("param-patch-duration").value),
+    attack_frequency: document.getElementById("param-frequency").value,
+    attack_strength: document.getElementById("param-strength").value,
+    complication_trigger: document.getElementById("param-complication").value,
+    expiry_rule: document.getElementById("param-expiry").value,
   });
-  if (res.ok) toast("Scenario parameters updated", "ok"); else toast(res.error, "error");
+  document.getElementById("params-result").textContent = res.ok ? "Saved. Current values reloaded from the session." : res.error;
+  if (res.ok) { toast("Scenario parameters updated", "ok"); location.reload(); }
+};
+
+document.getElementById("apply-difficulty-profile").onclick = async () => {
+  const difficulty = document.getElementById("param-difficulty").value;
+  if (!confirm(`Apply the saved ${difficulty} profile to this session? Its configured parameters will replace the current values.`)) return;
+  const res = await apiPost(`/api/sessions/${SID}/difficulty`, { difficulty, apply_profile: true });
+  if (res.ok) {
+    const applied = Object.entries(res.applied || {}).map(([key, value]) => `${key}=${value}`).join(" · ");
+    document.getElementById("params-result").textContent = `Applied: ${applied}`;
+    location.reload();
+  } else document.getElementById("params-result").textContent = res.error;
 };
 
 document.querySelectorAll("[data-assign]").forEach(btn => {

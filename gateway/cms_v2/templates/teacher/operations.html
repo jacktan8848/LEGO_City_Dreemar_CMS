@@ -12,8 +12,51 @@
 <div class="panel"><p>No session yet. <a href="{{ url_for('teacher_sessions') }}">Create a session</a> to use live teaching tools. Score rules and bulletin fields remain available below.</p></div>
 {% endif %}
 
+<div id="gateway-outage-warning" class="alert-error gateway-outage" role="alert" hidden>
+  <strong>TLR gateway unavailable.</strong> Classroom sessions, chat and local recording continue. State changes are queued for reconciliation.
+  <button class="btn btn-sm" id="gateway-retry" type="button">Retry connection</button>
+</div>
+<div id="gateway-recovered" class="hintline" role="status" hidden>Gateway connection and pending state reconciled.</div>
+
 <div class="grid grid-2col">
   {% if sess %}
+  <div class="panel">
+    <div class="panel-title">Authoritative Incident Control <span class="badge">CMS-029 · 036 · 044</span></div>
+    <p class="muted">Control the global Power / Water levels as defined in 1D.2. Teacher Clear & Lock clears and locks the current incident. Releasing the lock resumes normal updates without restoring previous incidents or rejected attacks; Rogue cannot bypass a teacher lock.</p>
+    <div id="authority-summary" class="hintline" role="status">Loading authoritative state…</div>
+    <div id="authority-sites" class="btn-grid" aria-label="Ten authoritative AR site intensities"></div>
+    <form id="authority-control-form" class="stack-form">
+      <div class="btn-row">
+        <label>Scenario <select id="authority-scenario"><option value="POWER">Power</option><option value="WATER">Water</option></select></label>
+        <label>Global level <input id="authority-level" type="number" min="0" max="5" value="1" required></label>
+        <label>Action <select id="authority-action"><option value="SET_LEVEL">Set level / Override</option><option value="CLEAR">Emergency clear + lock</option><option value="PAUSE">Pause</option><option value="RELEASE_OVERRIDE">Release override</option></select></label>
+      </div>
+      <label for="authority-reason">Reason for action (required for audit)</label>
+      <input id="authority-reason" maxlength="500" placeholder="e.g. On-site safety check / Classroom demonstration" required>
+      <div class="btn-row"><button class="btn btn-primary" type="submit">Apply incident control</button><button class="btn btn-danger" type="button" id="authority-reset">Reset entire session</button></div>
+    </form>
+    <div id="authority-result" class="hintline" role="status"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">TV1 News Broadcast Queue <span class="badge">CMS-042 · 043</span></div>
+    <p class="muted">TV1 is the only news channel, not an eleventh incident site. Global Level N maps to video P{N}/W{N}; cumulative site VFX and news playback run independently, without waiting for the video to finish.</p>
+    <div class="btn-row">
+      <label>Site video <select id="tv1-clip">{% for clip in tv1_catalog %}<option value="{{ clip.scenario }}:{{ clip.globalLevel }}">{{ clip.mediaId }} — {{ clip.mediaFile }}</option>{% endfor %}</select></label>
+      <button class="btn btn-primary" id="tv1-play" type="button">Play manually / Queue with priority</button>
+      <button class="btn btn-danger" id="tv1-stop" type="button">Stop current news</button>
+    </div>
+    <div id="tv1-current" class="hintline" role="status">Loading TV1…</div>
+    <div class="hintline"><label>Historical cue <select id="tv1-history"><option value="">Select a news item to replay</option></select></label><button class="btn btn-sm" id="tv1-replay" type="button">Replay selected</button></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Unity / TLR Recovery & Diagnostics <span class="badge">CMS-045 · 051 · 052 · 071</span></div>
+    <div id="adapter-health" class="hintline" role="status">Loading connection status…</div>
+    <div class="btn-row"><button class="btn" id="sync-retry" type="button">Retry pending state sync</button><a class="btn btn-ghosted" href="/admin/operations">System diagnostics</a></div>
+    <p class="muted">A device acknowledgement confirms receipt or presentation only; it does not constitute on-site AR acceptance. Camera registration, tracker operation, and on-site activation of P3/P4 and W3/W5 still require physical iPad testing.</p>
+  </div>
+
   <div class="panel">
     <div class="panel-title">Participant Oversight <span id="oversight-count" class="badge"></span></div>
     <table class="table"><thead><tr><th>Participant</th><th>Team</th><th>Presence</th><th>Latest action</th></tr></thead>
@@ -95,10 +138,12 @@
     </tbody></table>
   </div>
 </div>
+{% if sess %}<div class="grid grid-2col">{% include "_chat.html" %}</div>{% endif %}
 {% endblock %}
 {% block scripts %}
 <script>
 const teachingSessionId = {{ sess.id if sess else 'null' }};
+window.CMS.sessionId = teachingSessionId;
 
 document.querySelectorAll(".difficulty-profile").forEach(form => form.onsubmit = async e => {
   e.preventDefault();
@@ -205,7 +250,102 @@ document.querySelectorAll("[data-toggle-rule]").forEach(btn => btn.onclick = asy
   const res = await apiPost(`/api/score_rules/${btn.dataset.toggleRule}`, { enabled: btn.dataset.enabled !== "1" });
   if (res.ok) location.reload(); else toast(res.error, "error");
 });
-loadOversight(); loadBattle();
-if (teachingSessionId) setInterval(() => { loadOversight(); loadBattle(); }, 5000);
+async function loadAuthorityAndRecovery() {
+  if (!teachingSessionId) return;
+  const [authorityResponse, syncResponse] = await Promise.all([
+    fetch(`/api/sessions/${teachingSessionId}/battle_overview`),
+    fetch(`/api/sessions/${teachingSessionId}/sync`),
+  ]);
+  const authority = await authorityResponse.json();
+  if (authority.ok) {
+    const overview = authority.overview;
+    const states = Object.entries(overview.authoritative_scenarios || {});
+    document.getElementById("authority-summary").textContent =
+      `Session ${overview.status} · epoch ${overview.epoch} · ` + states.map(([scenario, s]) =>
+        `${scenario} Level ${s.level} · version ${s.version} · ${s.override ? `teacher ${s.override}` : "released"}`
+      ).join(" | ") + ` · Source ${authority.origin}`;
+    const sites = document.getElementById("authority-sites");
+    sites.replaceChildren();
+    (overview.authoritative_sites || []).forEach(site => {
+      const badge = document.createElement("span");
+      badge.className = `badge site-${site.status}`;
+      badge.textContent = `${site.siteId} · ${site.intensity > 0 ? `Intensity ${site.intensity}` : "Off"} · v${site.version}`;
+      sites.appendChild(badge);
+    });
+  }
+  const sync = await syncResponse.json();
+  if (sync.ok) {
+    document.getElementById("adapter-health").textContent =
+      `TLR ${sync.health.mockLive.toUpperCase()} · Unity ${sync.health.deliveryMode} · Pending sync ${sync.status.pendingSnapshots} · ${sync.health.liveVerified ? "live verified" : "mock / live unverified"}`;
+    const outage = sync.health.gatewayReachable === false;
+    document.getElementById("gateway-outage-warning").hidden = !outage;
+    document.getElementById("gateway-recovered").hidden = outage || sync.status.pendingSnapshots > 0;
+  }
+}
+
+document.getElementById("authority-control-form")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  const action = document.getElementById("authority-action").value;
+  const level = Number(document.getElementById("authority-level").value);
+  const result = document.getElementById("authority-result");
+  result.textContent = "Submitting…";
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/authority/events`, {
+    scenario: document.getElementById("authority-scenario").value,
+    action, level: action === "SET_LEVEL" ? level : (action === "CLEAR" ? 0 : null),
+    metadata: {reason: document.getElementById("authority-reason").value.trim()},
+  });
+  if (res.ok) {
+    result.textContent = `Accepted: ${res.outcome} · ${res.reason}`;
+    loadBattle(); loadAuthorityAndRecovery();
+  } else result.textContent = `Not applied: ${res.error || res.reason || "Request rejected"}`;
+});
+
+document.getElementById("authority-reset")?.addEventListener("click", async () => {
+  if (!confirm("Reset the entire session? Scores, both scenarios, teacher locks and the current TV1 queue will be reset. Historical audit records will be retained.")) return;
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/reset`, {});
+  if (res.ok) { toast("Session moved to a new epoch", "ok"); location.reload(); } else toast(res.error, "error");
+});
+
+async function loadTv1() {
+  if (!teachingSessionId) return;
+  const response = await fetch(`/api/sessions/${teachingSessionId}/tv1/queue`);
+  const res = await response.json();
+  if (!res.ok) return;
+  const current = res.queue.current;
+  document.getElementById("tv1-current").textContent = current
+    ? `Now playing ${current.mediaId} · ${current.headline} · ${current.status} · Pending ${res.queue.pendingCount} · ${current.origin}`
+    : `Nothing playing · Pending ${res.queue.pendingCount}`;
+  const history = document.getElementById("tv1-history");
+  const selected = history.value;
+  history.replaceChildren(new Option("Select a news item to replay", ""));
+  res.queue.history.forEach(cue => history.add(new Option(`${cue.cueId} · ${cue.mediaId} · ${cue.status}`, cue.cueId)));
+  history.value = selected;
+}
+
+document.getElementById("tv1-play")?.addEventListener("click", async () => {
+  const [scenario, level] = document.getElementById("tv1-clip").value.split(":");
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/tv1/manual`, {scenario, level: Number(level)});
+  if (res.ok) { toast(`TV1 queued: ${res.cue.mediaId}`, "ok"); loadTv1(); } else toast(res.error, "error");
+});
+document.getElementById("tv1-stop")?.addEventListener("click", async () => {
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/tv1/stop`, {reason: "teacher console stop"});
+  if (res.ok) loadTv1(); else toast(res.error, "error");
+});
+document.getElementById("tv1-replay")?.addEventListener("click", async () => {
+  const cueId = document.getElementById("tv1-history").value;
+  if (!cueId) { toast("Select a historical news item first", "error"); return; }
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/tv1/replay`, {cueId});
+  if (res.ok) loadTv1(); else toast(res.error, "error");
+});
+document.getElementById("gateway-retry")?.addEventListener("click", () => document.getElementById("sync-retry")?.click());
+document.getElementById("sync-retry")?.addEventListener("click", async () => {
+  const res = await apiPost(`/api/sessions/${teachingSessionId}/sync`, {});
+  if (res.ok) loadAuthorityAndRecovery(); else toast(res.error, "error");
+});
+
+loadOversight(); loadBattle(); loadAuthorityAndRecovery(); loadTv1();
+if (teachingSessionId) setInterval(() => {
+  loadOversight(); loadBattle(); loadAuthorityAndRecovery(); loadTv1();
+}, 5000);
 </script>
 {% endblock %}

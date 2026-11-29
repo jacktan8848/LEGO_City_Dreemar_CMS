@@ -19,6 +19,7 @@ import placement_service as ps
 import app as app_module
 
 db.DB_PATH = Path(tempfile.mkdtemp(prefix="cms_placement10_")) / "cms.db"
+ps.PLACEMENT_DIR = Path(tempfile.mkdtemp(prefix="cms_placement10_files_"))
 db.init_db()
 fails = 0
 created_ids = []

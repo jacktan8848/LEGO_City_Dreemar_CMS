@@ -298,7 +298,13 @@ def delete_training_records(session_id=None, older_than_days=None, actor_id=None
     """
     conn = connect()
     try:
+        if older_than_days is not None:
+            older_than_days = int(older_than_days)
+            if older_than_days < 1:
+                raise ValueError("older_than_days must be >= 1")
         if session_id is not None:
+            if not conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone():
+                raise ValueError("session not found")
             target_ids = [session_id]
         else:
             if older_than_days is None:
@@ -311,7 +317,14 @@ def delete_training_records(session_id=None, older_than_days=None, actor_id=None
         for sid in target_ids:
             conn.execute("DELETE FROM events WHERE session_id = ?", (sid,))
             conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM tv1_delivery_receipts WHERE cue_id IN "
+                         "(SELECT cue_id FROM tv1_broadcast_queue WHERE session_id=?)", (sid,))
+            conn.execute("DELETE FROM tv1_broadcast_queue WHERE session_id=?", (sid,))
             conn.execute("DELETE FROM incident_events WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM incident_event_receipts WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM teacher_overrides WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM authoritative_scenarios WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM sync_outbox WHERE session_id = ?", (sid,))
             conn.execute("DELETE FROM scenario_state WHERE session_id = ?", (sid,))
             conn.execute("DELETE FROM session_participants WHERE session_id = ?", (sid,))
         conn.execute(
@@ -370,7 +383,7 @@ def update_session_params(session_id, **fields):
     if bad:
         raise ValueError(f"invalid session params: {bad}")
     if not fields:
-        return
+        return None
     sets = ", ".join(f"{k} = ?" for k in fields)
     execute(f"UPDATE sessions SET {sets} WHERE id = ?",
             (*fields.values(), session_id))
@@ -961,7 +974,7 @@ def _audit_hash(prev_hash, payload):
 
 
 def write_audit(actor_id, actor_name, action, entity_type=None, entity_id=None,
-                detail=None, ip=None, session_id=None, result="allowed"):
+                detail=None, ip=None, session_id=None, result="allowed", conn=None):
     """Append an immutable audit entry with a verifiable hash chain.
 
     应用层不提供对 audit_log 的 UPDATE/DELETE 入口；每行保存 prev_hash 与
@@ -970,7 +983,9 @@ def write_audit(actor_id, actor_name, action, entity_type=None, entity_id=None,
     stored_detail = (
         json.dumps(detail, ensure_ascii=False) if isinstance(detail, (dict, list)) else detail
     )
-    conn = connect()
+    owned_conn = conn is None
+    if owned_conn:
+        conn = connect()
     try:
         with _audit_append_lock:
             last = conn.execute(
@@ -991,10 +1006,12 @@ def write_audit(actor_id, actor_name, action, entity_type=None, entity_id=None,
                 (actor_id, actor_name, action, entity_type, entity_id, stored_detail,
                  ip, session_id, result, prev_hash, row_hash),
             )
-            conn.commit()
+            if owned_conn:
+                conn.commit()
             return cur.lastrowid
     finally:
-        conn.close()
+        if owned_conn:
+            conn.close()
 
 
 def list_audit(limit=200):
@@ -1269,22 +1286,24 @@ def update_score_rule(rule_id, delta=None, enabled=None, cooldown_sec=None):
 def record_incident_event(*, event_id, session_id, scenario, action, level,
                           event_time, source, actor_id=None, metadata=None,
                           origin="mock"):
-    """幂等写入：相同 event_id 不重复插入，返回 (row_id, was_duplicate)。"""
-    existing = query(
-        "SELECT id FROM incident_events WHERE event_id=?", (event_id,), one=True
-    )
+    """兼容旧调用名，但所有当前事件仍经权威入口校验、去重和审计。"""
+    existing = query("SELECT id FROM incident_events WHERE event_id=?", (event_id,), one=True)
     if existing:
         return existing["id"], True
-    meta = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
-    row_id = execute(
-        """INSERT INTO incident_events
-           (event_id, session_id, scenario, action, level, event_time,
-            source, actor_id, metadata, origin)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (event_id, session_id, scenario, action, level, event_time,
-         source, actor_id, meta, origin),
-    )
-    return row_id, False
+    import incident_authority as authority
+    event = dict(eventId=event_id, sessionId=session_id, scenario=scenario,
+                 action=action, level=level, eventTime=event_time, source=source,
+                 actorId=actor_id, metadata=metadata, origin=origin)
+    if source in ("red", "blue", "teacher", "rogue"):
+        actor = get_user(actor_id)
+        if not actor:
+            raise authority.IncidentAuthorizationError("authenticated actor not found")
+        result = authority.ingest(event, actor=dict(actor), default_origin=origin)
+    else:
+        event["authenticated"] = True
+        result = authority.ingest(event, default_origin=origin)
+    stored = query("SELECT id FROM incident_events WHERE event_id=?", (event_id,), one=True)
+    return stored["id"], result["outcome"] == "duplicate"
 
 
 def list_incident_events(session_id, limit=None):
@@ -1420,26 +1439,13 @@ AR_SITE_IDS = ("W1", "W2", "W3", "W4", "W5", "P1", "P2", "P3", "P4", "P5")
 
 
 def site_health_overview(session_id):
-    """聚合 10 点位的当前等级/状态。B 类阶段从 incident_events(origin=mock)
-    与 scenario_state 推导；A 类接线后同一接口直接读真实事件。"""
-    sites = {site: {"site": site, "level": 0, "status": "secure",
-                    "last_source": None, "origin": None}
-             for site in AR_SITE_IDS}
-    for ev in list_incident_events(session_id):
-        site = None
-        meta = None
-        try:
-            meta = json.loads(ev["metadata"]) if ev["metadata"] else None
-        except (TypeError, ValueError):
-            meta = None
-        if meta and isinstance(meta, dict):
-            site = meta.get("site")
-        if site in sites and ev["level"] is not None:
-            sites[site]["level"] = ev["level"]
-            sites[site]["last_source"] = ev["source"]
-            sites[site]["origin"] = ev["origin"]
-            sites[site]["status"] = "compromised" if ev["level"] >= 4 else (
-                "under_attack" if ev["level"] > 0 else "secure")
+    """十点位健康只读取权威快照，不让旧模拟事件覆盖当前状态。"""
+    import incident_authority as authority
+    current = authority.snapshot(session_id)
+    sites = {row["siteId"]: {
+        "site": row["siteId"], "level": row["intensity"], "status": row["status"],
+        "last_source": row["lastSource"], "origin": row["origin"],
+    } for row in current["sites"]}
     return [sites[s] for s in AR_SITE_IDS]
 
 

@@ -99,14 +99,18 @@ listed = {c["key"]: c["value"] for c in db.list_config(include_secrets=False)}
 print("secret masked in listing:", listed.get("secret_test") == "********")
 assert listed.get("secret_test") == "********"
 
-# 10. canonical 事件幂等
+# 10. canonical 事件幂等（通过已鉴权模拟源进入权威服务）
+import incident_authority as authority
+sid = db.create_session("Canonical foundation", admin["id"])
+db.set_session_status(sid, "active")
 eid = "evt-test-001"
-r1 = db.record_incident_event(event_id=eid, session_id=1, scenario="WATER_ATTACK",
-                              action="SET_LEVEL", level=2, event_time=_t.strftime("%Y-%m-%dT%H:%M:%S"),
-                              source="red", actor_id=2, origin="mock")
-r2 = db.record_incident_event(event_id=eid, session_id=1, scenario="WATER_ATTACK",
-                              action="SET_LEVEL", level=2, event_time=_t.strftime("%Y-%m-%dT%H:%M:%S"),
-                              source="red", actor_id=2, origin="mock")
+event_time = authority.iso_utc(authority.utc_now())
+r1 = db.record_incident_event(event_id=eid, session_id=sid, scenario="WATER_ATTACK",
+                              action="SET_LEVEL", level=2, event_time=event_time,
+                              source="simulator", actor_id=admin["id"], origin="mock")
+r2 = db.record_incident_event(event_id=eid, session_id=sid, scenario="WATER_ATTACK",
+                              action="SET_LEVEL", level=2, event_time=event_time,
+                              source="simulator", actor_id=admin["id"], origin="mock")
 print("incident idempotent:", r1[0] == r2[0], "duplicate flag on 2nd:", r2[1])
 assert r1[0] == r2[0] and r2[1] is True
 

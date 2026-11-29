@@ -64,6 +64,13 @@
     </div>
 
     <div class="panel">
+      <div class="panel-title">Ten-site Infrastructure <span id="infra-summary" class="badge">Loading…</span></div>
+      <p class="muted">These are the authoritative local intensities from the current Power / Water incident, not button-derived status. W/P sites can have different levels.</p>
+      <div id="infra-sites" class="btn-grid"></div>
+      <div id="defence-state" class="hintline"></div>
+    </div>
+
+    <div class="panel">
       <div class="panel-title">Protection Score</div>
       <div class="scorebar-wrap">
         <div class="scorebar blue"><div id="blue-bar" style="width: {{ boot.state.blue_score }}%"></div></div>
@@ -83,9 +90,7 @@
         <button class="btn btn-defence {{ t.cls }}" data-defence="{{ t.action }}">{{ t.label }}</button>
         {% endfor %}
       </div>
-      {% if tools | length < 10 %}
-      <div class="hintline">Your trainer has enabled {{ tools | length }} of 10 available tools for this session.</div>
-      {% endif %}
+      <div id="defence-result" class="hintline" role="status" aria-live="polite">Choose a defence action to see its actual effect and score result.</div>
     </div>
 
     <div class="panel">
@@ -111,14 +116,37 @@
 <script>
 if (CMS.sessionId) {
   initDashboard();
+  async function loadInfrastructure() {
+    try {
+      const r = await fetch(`/api/sessions/${CMS.sessionId}/infrastructure`);
+      const res = await r.json();
+      if (!res.ok) return;
+      const sites = document.getElementById("infra-sites"); sites.replaceChildren();
+      res.sites.forEach(site => {
+        const badge = document.createElement("span");
+        badge.className = `badge site-${site.status}`;
+        badge.textContent = `${site.site} · ${site.status.replace("_", " ")} · Intensity ${site.level}`;
+        sites.appendChild(badge);
+      });
+      document.getElementById("infra-summary").textContent = `${res.summary.secure} secure · ${res.summary.under_attack} attacked · ${res.summary.compromised} compromised`;
+      document.getElementById("defence-state").textContent = `Security strength ${res.security_strength}/3 · Patch duration ${res.patch_duration_seconds}s · ${res.patch_remaining_seconds > 0 ? `Patch active for ${res.patch_remaining_seconds}s` : "No patch active"} · Source ${res.origin}`;
+      if (res.patch_remaining_seconds > 0) showPatch(res.patch_remaining_seconds);
+    } catch (e) { document.getElementById("defence-state").textContent = "Infrastructure refresh unavailable; the last known status is retained."; }
+  }
   document.querySelectorAll("[data-defence]").forEach(btn => {
     btn.addEventListener("click", async () => {
       deploying(btn, 2);
+      const result = document.getElementById("defence-result");
+      result.textContent = "Submitting defence…";
       const res = await apiPost("/api/defence", { action: btn.dataset.defence });
-      if (!res.ok) toast(res.error || "Defence failed", "error");
-      else if (res.warning) toast(res.warning, "warn");
+      if (!res.ok) { result.textContent = `Not applied: ${res.error || "Defence failed"}`; toast(res.error || "Defence failed", "error"); return; }
+      result.textContent = `${res.label} succeeded. Blue +${res.blue_delta}, Red ${res.red_delta >= 0 ? "+" : ""}${res.red_delta}. Total Blue ${res.blue_score}, Red ${res.red_score}. ${res.patch_seconds ? `Patch active: ${res.patch_seconds}s.` : ""} ${res.mitigation}`;
+      if (res.warning) { result.textContent += ` ${res.warning}`; toast(res.warning, "warn"); }
+      loadInfrastructure();
     });
   });
+  loadInfrastructure();
+  setInterval(loadInfrastructure, 5000);
 } else {
   waitForSession();
 }

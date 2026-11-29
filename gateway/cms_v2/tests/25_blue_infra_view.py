@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
-"""25 — CMS-022 双场景 10 点位基础设施视图（W1-5/P1-5，模拟来源标注 mock）。"""
+"""25 — CMS-022 十点位视图读取 1D.2 权威状态，不另造独立点位事件。"""
 import sys
-import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cms_test_helper import bootstrap, make_clients, check
@@ -25,32 +24,37 @@ check(fails, "022 点位 ID 正确",
 check(fails, "022 初始全 secure", all(s["status"] == "secure" and s["level"] == 0 for s in body["sites"]))
 check(fails, "022 汇总初始", body["summary"]["secure"] == 10 and body["summary"]["compromised"] == 0)
 
-# 注入模拟 canonical 事件（origin=mock，显式标注）
-now = time.strftime("%Y-%m-%dT%H:%M:%S")
-def ev(site, level, source="red", action="SET_LEVEL"):
-    eid = f"evt-{sid}-{site}-{level}-{time.time_ns()}"
-    db.record_incident_event(
-        event_id=eid, session_id=sid, scenario="POWER_STATION_ATTACK",
-        action=action, level=level, event_time=now, source=source,
-        actor_id=blue_id, metadata={"site": site}, origin="mock")
+# 合同 1D.2 是场景全局等级驱动点位，不允许 P2 独立升到 5。
+import incident_authority as authority
+import uuid
 
-ev("P1", 2)   # under_attack
-ev("P2", 5)   # compromised
-ev("W1", 4)   # compromised
+
+def ev(scenario, level):
+    authority.ingest({
+        "eventId": str(uuid.uuid4()), "sessionId": sid, "scenario": scenario,
+        "action": "SET_LEVEL", "level": level,
+        "eventTime": authority.iso_utc(authority.utc_now()),
+        "source": "simulator", "origin": "mock", "authenticated": True,
+    })
+
+
+teacher.post(f"/api/sessions/{sid}/status", json={"status": "active"})
+ev("POWER", 2)   # P1=2 / P2=1
+ev("WATER", 4)   # W1=4 / W2=3 / W3=2 / W4=1
 r = blue.get(f"/api/sessions/{sid}/infrastructure")
 body = r.get_json()
 sites = {s["site"]: s for s in body["sites"]}
 check(fails, "022 P1 受攻击等级2", sites["P1"]["level"] == 2 and sites["P1"]["status"] == "under_attack")
-check(fails, "022 P2 失陷等级5", sites["P2"]["level"] == 5 and sites["P2"]["status"] == "compromised")
+check(fails, "022 P2 累积强度1", sites["P2"]["level"] == 1 and sites["P2"]["status"] == "under_attack")
 check(fails, "022 W1 失陷等级4", sites["W1"]["status"] == "compromised")
 check(fails, "022 其余仍 secure", sites["W5"]["status"] == "secure")
-check(fails, "022 汇总: 2失陷1受攻7安全",
-      body["summary"]["compromised"] == 2 and body["summary"]["under_attack"] == 1
-      and body["summary"]["secure"] == 7)
+check(fails, "022 汇总: 1失陷5受攻4安全",
+      body["summary"]["compromised"] == 1 and body["summary"]["under_attack"] == 5
+      and body["summary"]["secure"] == 4)
 check(fails, "022 来源标注 mock", body["origin"] == "mock" and sites["P1"]["origin"] == "mock")
 
-# 同点位更高等级覆盖（取最新事件）
-ev("P1", 5)
+# 全局 Level 5 时 P1 强度 5，累积激活五个点位。
+ev("POWER", 5)
 r = blue.get(f"/api/sessions/{sid}/infrastructure")
 sites = {s["site"]: s for s in r.get_json()["sites"]}
 check(fails, "022 等级更新为最新事件", sites["P1"]["level"] == 5 and sites["P1"]["status"] == "compromised")

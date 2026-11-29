@@ -43,6 +43,11 @@ for action in ("strengthen_firewall", "monitor_traffic", "lock_down_access",
           r.get("ok") and "blue_score" in r and "red_score" in r)
 defence_events = [e for e in db.list_events(sid) if e["event_type"] == "defence"]
 check(fails, "026 防守尝试均记录历史", len(defence_events) >= 6)
+check(fails, "026 防守反馈包含实际动作、增减分和是否缓解", all(
+    key in blue.post("/api/defence", json={"action": "strengthen_firewall"}).get_json()
+    for key in ("label", "blue_delta", "red_delta", "mitigation", "patch_seconds")))
+r = blue.post("/api/defence", json={"action": "patch_vulnerability"}).get_json()
+check(fails, "026 补丁反馈包含时长", r["patch_seconds"] == 30)
 check(fails, "026 蓝队分数增长", db.get_state(sid)["blue_score"] > 0)
 # 未知防守动作拒绝
 r = blue.post("/api/defence", json={"action": "magic_shield"}).get_json()

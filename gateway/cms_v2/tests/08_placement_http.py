@@ -4,13 +4,17 @@ import io
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-BASE = os.environ.get("CMS_TEST_BASE", "http://127.0.0.1:5001")
+BASE = os.environ.get("CMS_TEST_BASE")
+if not BASE:
+    print("SKIP: 08 需要独立 HTTP 测试服务；请设置 CMS_TEST_BASE（不得默认写开发库）。")
+    sys.exit(0)
 fails = 0
 
 
@@ -25,7 +29,7 @@ def placement(points):
     return json.dumps({
         "version": 2, "revision": 1, "source": "client-field",
         "sceneName": "LEGO_Accident_Effects", "coordinateSpace": "marker-relative",
-        "units": "metres", "signature": "sig-" + str(points),
+        "units": "metres", "signature": "sig-" + str(points) + "-" + str(uuid.uuid4()),
         "exportedAtUtc": "2026-11-23 10:00:00 UTC",
         "points": [{"pointId": p, "level": 5, "markerName": p, "hasAnchor": True,
                     "rootOffset": {"x": 0.1, "y": 0.2, "z": 0.3}, "effects": []}
@@ -113,13 +117,14 @@ check("download after delete 404",
       teacher.get(BASE + f"/api/placements/{fid}/download").status_code == 404)
 
 # --- 8. audit trail present ---
-import sqlite3
-conn = sqlite3.connect(Path(__file__).resolve().parent.parent / "cms.db")
-actions = {row[0] for row in conn.execute(
-    "SELECT DISTINCT action FROM audit_log WHERE action LIKE 'placement_%'")}
+# 审计通过隔离 CMS 的授权导出接口读取，禁止误连开发 cms.db。
+r = adm.get(BASE + "/api/admin/audit/export")
+check("audit export 200", r.status_code == 200, str(r.status_code))
+audit_text = r.content.decode("utf-8-sig") if r.status_code == 200 else ""
 check("audit has upload/activate/delete/rejected",
-      {"placement_uploaded", "placement_activated", "placement_deleted",
-       "placement_upload_rejected"}.issubset(actions), str(actions))
+      all(action in audit_text for action in
+          ("placement_uploaded", "placement_activated", "placement_deleted",
+           "placement_upload_rejected")))
 
 print("\nHTTP PLACEMENT FAILURES:", fails)
 raise SystemExit(1 if fails else 0)

@@ -42,6 +42,9 @@ import session_state as sm
 import reporting
 import scoring_service
 import five_stage
+import incident_authority as authority
+import tlr_adapter
+import news_service
 import system_service
 
 # ─── App setup ───────────────────────────────────────────────────────
@@ -238,6 +241,28 @@ def online_user_ids(session_id):
         return sorted(_presence.get(session_id, {}).keys())
 
 
+def publish_authority_snapshot(session_id, snapshot):
+    """同一权威快照同时供浏览器与 Unity；网络失败只记待同步，不改写状态。"""
+    emit_event(session_id, "authoritative_snapshot", snapshot)
+    if snapshot["sessionStatus"] != "waiting":
+        import tlr_adapter
+        return tlr_adapter.deliver_snapshot(snapshot)
+    return []
+
+
+def publish_news_queue(session_id, queue):
+    emit_event(session_id, "tv1_broadcast_queue", queue)
+    return queue
+
+
+def incident_http_error(exc):
+    if isinstance(exc, authority.IncidentAuthorizationError):
+        return jsonify(ok=False, error=str(exc)), 403
+    if isinstance(exc, authority.IncidentSessionError):
+        return jsonify(ok=False, error=str(exc)), 404
+    return jsonify(ok=False, error=str(exc)), 400
+
+
 def emit_stats(session_id):
     emit_event(session_id, "stats_update", {
         "hints": db.count_events(session_id, "hint"),
@@ -372,7 +397,7 @@ def teacher_dashboard():
     return render_template(
         "teacher/dashboard.html",
         sess=sess, participants=participants, events=events,
-        boot=_dashboard_boot(sess, user),
+        boot=_dashboard_boot(sess, user), history_session_id=sess["id"] if sess else None,
     )
 
 
@@ -431,6 +456,9 @@ def admin_operations():
         if system_service.BACKUP_DIR.exists() else [],
         config=db.list_config(include_secrets=False),
         diagnostics=system_service.diagnostics(),
+        sessions=db.list_sessions(),
+        history_sessions=db.list_sessions(),
+        retention_days=db.get_config("retention_days", 180),
         ari_contract=_ari_placeholder.describe_contract(),
     )
 
@@ -444,9 +472,11 @@ def teacher_operations():
     return render_template(
         "teacher/operations.html",
         sess=sess, sessions=db.list_sessions(),
+        history_session_id=sess["id"] if sess else None,
         rules=db.list_score_rules(),
         difficulty_profiles=db.list_difficulty_profiles(),
         fields=db.list_bulletin_fields(),
+        tv1_catalog=news_service.catalog(),
         instructions=db.list_scheduled_instructions(sess["id"]) if sess else [],
         can_edit_rules=session["role"] == "dreemar_admin",
         five_stage_enabled=bool(db.get_config("five_stage_timer_enabled", 0)),
@@ -604,6 +634,7 @@ def red_dashboard():
     return render_template(
         "red_team/dashboard.html",
         sess=sess, boot=_dashboard_boot(sess, user, team),
+        history_session_id=sess["id"] if sess else None,
         tools=allowed_tools(RED_TOOL_BUTTONS, sess) if sess else [],
         briefing=db.get_briefing(sess["id"], "red") if sess else None,
     )
@@ -618,6 +649,7 @@ def blue_dashboard():
     return render_template(
         "blue_team/dashboard.html",
         sess=sess, boot=_dashboard_boot(sess, user, team),
+        history_session_id=sess["id"] if sess else None,
         tools=allowed_tools(BLUE_TOOL_BUTTONS, sess) if sess else [],
         briefing=db.get_briefing(sess["id"], "blue") if sess else None,
     )
@@ -627,10 +659,14 @@ def blue_dashboard():
 @role_required("rogue_admin")
 def rogue_dashboard():
     user = current_user()
-    sess = db.latest_open_session()
+    session_id = request.args.get("session_id", type=int)
+    sess = db.get_session(session_id) if session_id else db.latest_open_session()
     return render_template(
         "rogue_admin/dashboard.html",
         sess=sess, boot=_dashboard_boot(sess, user),
+        history_session_id=sess["id"] if sess else None,
+        tv1_catalog=news_service.catalog(),
+        history_sessions=db.list_sessions(),
     )
 
 
@@ -1037,21 +1073,25 @@ def api_change_user_role(user_id):
 def api_retention_cleanup():
     """CMS-005 按保留策略删除训练记录（账号与审计保留），全程留痕。"""
     data = request.get_json(silent=True) or {}
-    if "retention_days" in data:
-        days = int(data["retention_days"])
-        if days < 1:
-            return jsonify(ok=False, error="retention_days must be >= 1")
-        db.set_config("retention_days", days, updated_by=session["user_id"])
-        db.write_audit(session["user_id"], session["username"], "retention_policy_change",
-                       "config", None, {"retention_days": days}, ip=request.remote_addr)
-    session_id = data.get("session_id")
-    if session_id is not None:
-        affected = db.delete_training_records(session_id=int(session_id),
-                                              actor_id=session["user_id"])
-    else:
-        affected = db.delete_training_records(
-            older_than_days=db.get_config("retention_days", 180),
-            actor_id=session["user_id"])
+    try:
+        if "retention_days" in data:
+            days = int(data["retention_days"])
+            if days < 1:
+                return jsonify(ok=False, error="retention_days must be >= 1")
+            db.set_config("retention_days", days, updated_by=session["user_id"])
+            db.write_audit(session["user_id"], session["username"], "retention_policy_change",
+                           "config", None, {"retention_days": days}, ip=request.remote_addr)
+        session_id = data.get("session_id")
+        if session_id is not None:
+            session_id = int(session_id)
+            affected = db.delete_training_records(session_id=session_id,
+                                                  actor_id=session["user_id"])
+        else:
+            affected = db.delete_training_records(
+                older_than_days=db.get_config("retention_days", 180),
+                actor_id=session["user_id"])
+    except (TypeError, ValueError) as exc:
+        return jsonify(ok=False, error=str(exc)), 400
     db.write_audit(session["user_id"], session["username"], "training_records_delete",
                    "training", None, {"affected_sessions": affected},
                    ip=request.remote_addr)
@@ -1184,6 +1224,160 @@ def api_ari_suggest():
     data = request.get_json(silent=True) or {}
     result = _ari_placeholder.suggest(data.get("session_id"), data.get("context"))
     return jsonify(ok=True, result=result)
+
+
+# ─── CMS-069~071 授权适配器、模拟回放与 Unity 状态恢复 ──────────────
+def _adapter_call(callback, *args, **kwargs):
+    try:
+        result = callback(*args, **kwargs)
+        return jsonify(result), 200
+    except (authority.IncidentValidationError, authority.IncidentAuthorizationError,
+            authority.IncidentSessionError) as exc:
+        return incident_http_error(exc)
+
+
+@app.route("/api/adapters/tlr/events", methods=["POST"])
+def api_authorised_tlr_event():
+    """独立 HMAC 输入，不依赖 CMS 登录 Cookie，也不修改旧网关。"""
+    result = _adapter_call(tlr_adapter.receive_http, request)
+    if result[1] == 200:
+        body = result[0].get_json()
+        publish_authority_snapshot(body["snapshot"]["sessionId"],
+                                   authority.snapshot(body["snapshot"]["sessionId"]))
+    return result
+
+
+@app.route("/api/adapters/tlr/configuration", methods=["GET"])
+@role_required("dreemar_admin", "teacher")
+def api_tlr_configuration():
+    return jsonify(ok=True, configuration=tlr_adapter.configuration_matrix())
+
+
+@app.route("/api/sessions/<int:session_id>/simulator/events", methods=["POST"])
+@role_required("teacher", "dreemar_admin")
+def api_simulator_event(session_id):
+    data = request.get_json(silent=True) or {}
+    data.update(sessionId=session_id, source="simulator", origin="mock", authenticated=True)
+    data["metadata"] = {**(data.get("metadata") or {}), "triggeredBy": current_user()["username"]}
+    result = _adapter_call(authority.ingest, data)
+    if result[1] == 200:
+        result[0].get_json()  # validate serialisation before broadcasting
+        publish_authority_snapshot(session_id, authority.snapshot(session_id))
+    return result
+
+
+@app.route("/api/sessions/<int:session_id>/authority/events", methods=["POST"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_authority_override(session_id):
+    """教师/Rogue 控制台统一入口；教师锁、释放和暂停均由 authority 仲裁。"""
+    user = current_user()
+    data = request.get_json(silent=True) or {}
+    data["sessionId"] = session_id
+    data["source"] = "teacher" if user["role"] in ("teacher", "dreemar_admin") else "rogue"
+    data["origin"] = "manual"
+    data["actorId"] = user["id"]
+    data["eventId"] = data.get("eventId") or f"control-{session_id}-{user['id']}-{time.time_ns()}"
+    result = _adapter_call(authority.ingest, data, actor=user)
+    body = result[0].get_json()
+    if body.get("outcome") in ("rejected_lock", "rejected_session", "rejected_conflict"):
+        return result[0], 409
+    if result[1] == 200:
+        publish_authority_snapshot(session_id, authority.snapshot(session_id))
+    return result
+
+
+@app.route("/api/sessions/<int:session_id>/tv1/catalog", methods=["GET"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_tv1_catalog(session_id):
+    return jsonify(ok=True, channel="TV1", clips=news_service.catalog())
+
+
+@app.route("/api/sessions/<int:session_id>/tv1/queue", methods=["GET"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_tv1_queue(session_id):
+    return jsonify(ok=True, queue=news_service.queue_snapshot(session_id))
+
+
+@app.route("/api/sessions/<int:session_id>/tv1/manual", methods=["POST"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_tv1_manual(session_id):
+    data = request.get_json(silent=True) or {}
+    try:
+        cue, created = news_service.manual(session_id, data.get("scenario"), data.get("level"),
+                                          current_user(), cue_id=data.get("cueId"))
+    except news_service.NewsValidationError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    queue = news_service.queue_snapshot(session_id)
+    publish_news_queue(session_id, queue)
+    return jsonify(ok=True, created=created, cue=cue, queue=queue)
+
+
+@app.route("/api/sessions/<int:session_id>/tv1/stop", methods=["POST"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_tv1_stop(session_id):
+    reason = (request.get_json(silent=True) or {}).get("reason", "operator stop")
+    cue = news_service.stop(session_id, current_user(), reason=reason)
+    queue = news_service.queue_snapshot(session_id)
+    publish_news_queue(session_id, queue)
+    return jsonify(ok=True, stoppedCue=cue["cueId"] if cue else None, queue=queue)
+
+
+@app.route("/api/sessions/<int:session_id>/tv1/replay", methods=["POST"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_tv1_replay(session_id):
+    cue_id = (request.get_json(silent=True) or {}).get("cueId")
+    try:
+        cue = news_service.replay(session_id, cue_id, current_user())
+    except news_service.NewsValidationError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    queue = news_service.queue_snapshot(session_id)
+    publish_news_queue(session_id, queue)
+    return jsonify(ok=True, cue=cue, queue=queue)
+
+
+@app.route("/api/sessions/<int:session_id>/simulator/replay", methods=["GET"])
+@role_required("teacher", "dreemar_admin", "rogue_admin")
+def api_simulator_replay(session_id):
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
+    return jsonify(ok=True, origin="mock", results=authority.replay_results(session_id),
+                   snapshot=authority.snapshot(session_id))
+
+
+@app.route("/api/unity/sessions/<int:session_id>/snapshot", methods=["GET", "POST"])
+def api_unity_snapshot(session_id):
+    """受本地 viewer token 保护；只呈现状态，不在恢复时重放攻击或新闻。"""
+    if not tlr_adapter.authorise_viewer(request):
+        return jsonify(ok=False, error="valid viewer token is required"), 403
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        return _adapter_call(tlr_adapter.acknowledge_poll, session_id,
+                             data.get("deviceId"), data.get("epoch"),
+                             data.get("clientVersions"))
+    data = request.args
+    return jsonify(tlr_adapter.snapshot_for_recovery(session_id, device_id=data.get("deviceId")))
+
+
+@app.route("/api/unity/sessions/<int:session_id>/news/ack", methods=["POST"])
+def api_unity_news_ack(session_id):
+    if not tlr_adapter.authorise_viewer(request):
+        return jsonify(ok=False, error="valid viewer token is required"), 403
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(news_service.acknowledge(session_id, data.get("cueId"),
+                                               data.get("deviceId"), data.get("status"), data.get("epoch")))
+    except news_service.NewsValidationError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
+@app.route("/api/sessions/<int:session_id>/sync", methods=["GET", "POST"])
+@role_required("dreemar_admin", "teacher", "rogue_admin")
+def api_unity_sync(session_id):
+    if request.method == "POST":
+        return jsonify(ok=True, results=tlr_adapter.retry_pending(),
+                       status=tlr_adapter.outbox_status(session_id))
+    return jsonify(ok=True, status=tlr_adapter.outbox_status(session_id),
+                   health=tlr_adapter.adapter_health(session_id))
 
 
 # ─── API: sessions ───────────────────────────────────────────────────
@@ -1368,7 +1562,19 @@ def api_instantiate_template(template_id):
 def end_session(session_id, user=None):
     """Finalise a session — used by the End button and the countdown timer."""
     db.set_session_status(session_id, "ended")
-    gw.fire_clear()
+    # 会话控制必须统一进入权威服务，结束时阻止所有场景的旧事件复活。
+    authority_snapshot = authority.snapshot(session_id)
+    for scenario, current in authority_snapshot["scenarios"].items():
+        if current["level"] <= 0:
+            continue
+        result = authority.ingest({
+            "eventId": f"system-end-{session_id}-{scenario}-{authority_snapshot['epoch']}-{time.time_ns()}",
+            "sessionId": session_id, "scenario": scenario, "action": "CLEAR", "level": 0,
+            "eventTime": authority.iso_utc(authority.utc_now()), "source": "system",
+            "origin": "manual", "metadata": {"reason": "session ended or timer expiry"},
+        })
+        authority_snapshot = result["snapshot"]
+    publish_authority_snapshot(session_id, authority_snapshot)
     state = db.get_state(session_id)
     winner = "red_win" if state["red_score"] >= 100 else "blue_win"
     db.log_event(session_id, user["id"] if user else None, "clear", "session_ended",
@@ -1423,6 +1629,10 @@ def api_session_status(session_id):
 
     db.set_session_status(session_id, status)
 
+    # 暂停保留当前等级但冻结普通输入；恢复不重新触发攻击，只同步权威状态。
+    if status in ("active", "paused"):
+        publish_authority_snapshot(session_id, authority.snapshot(session_id))
+
     # 首次激活计时会话时武装倒计时；暂停/恢复保留剩余（ticker 仅在 active 倒数）
     if (status == "active" and sess["time_limit_minutes"]
             and sess["time_remaining_seconds"] is None):
@@ -1446,9 +1656,9 @@ def api_session_reset(session_id):
     if not sess:
         return jsonify(ok=False, error="session not found"), 404
     user = current_user()
-    # 复位开启新计分纪元，旧报告/事件完整保留，当前状态从零开始。
-    db.start_score_epoch(session_id)
+    # 复位只由权威服务开启一个新纪元，旧报告/事件完整保留。
     db.reset_scenario_state(session_id)
+    authority_snapshot = authority.reset_authority(session_id)
     db.set_session_status(session_id, "waiting")
     db.execute("UPDATE sessions SET time_remaining_seconds = NULL, "
                "started_at = NULL, ended_at = NULL WHERE id = ?", (session_id,))
@@ -1463,6 +1673,7 @@ def api_session_reset(session_id):
     emit_feed(session_id, "Session reset to waiting room", "system", user)
     emit_event(session_id, "session_status", {"status": "waiting", "stage": "waiting"})
     emit_scores(session_id)
+    emit_event(session_id, "authoritative_snapshot", authority_snapshot)
     return jsonify(ok=True, status="waiting")
 
 
@@ -1582,15 +1793,19 @@ def api_infrastructure(session_id):
     compromised = sum(1 for s in sites if s["status"] == "compromised")
     under = sum(1 for s in sites if s["status"] == "under_attack")
     state = db.get_state(session_id)
+    sess = db.get_session(session_id)
     return jsonify(ok=True, sites=sites,
                    summary={"total": len(sites), "compromised": compromised,
                             "under_attack": under, "secure": len(sites) - compromised - under,
                             "power_status": state["power_status"],
                             "water_status": state["water_status"]},
-                   origin="mock")
+                   origin="mock",
+                   security_strength=sess["security_strength"],
+                   patch_remaining_seconds=max(0, int(rt(session_id)["patch_until"] - time.time())),
+                   patch_duration_seconds=sess["patch_duration_seconds"] or db.get_config("patch_duration_seconds", 30))
 
 
-# ─── CMS-027 教师监督：逐人在线状态与最近活动（支持 10 人名单）────────
+# ─── CMS-027 逐人在线状态与最近活动（支持 10 人名单）────────
 @app.route("/api/sessions/<int:session_id>/oversight")
 @role_required("teacher", "dreemar_admin", "rogue_admin")
 def api_oversight(session_id):
@@ -1609,6 +1824,7 @@ def api_battle_overview(session_id):
     sess = db.get_session(session_id)
     if not sess:
         return jsonify(ok=False, error="session not found"), 404
+    authoritative = authority.snapshot(session_id)
     state = db.get_state(session_id)
     sites = db.site_health_overview(session_id)
     compromised = sum(1 for s in sites if s["status"] == "compromised")
@@ -1631,6 +1847,11 @@ def api_battle_overview(session_id):
         "threats": {"compromised": compromised, "under_attack": under,
                     "secure": len(sites) - compromised - under},
         "patch_remaining_seconds": max(0, int(r["patch_until"] - time.time())),
+        "patch_duration_seconds": sess["patch_duration_seconds"] or db.get_config("patch_duration_seconds", 30),
+        "security_strength": sess["security_strength"],
+        "epoch": authoritative["epoch"],
+        "authoritative_scenarios": authoritative["scenarios"],
+        "authoritative_sites": authoritative["sites"],
         "hints_given": db.count_events(session_id, "hint"),
         "hint_budget": sess["hint_budget"],
         "announcements": db.count_events(session_id, "announcement"),
@@ -1794,7 +2015,9 @@ def api_chat_history(session_id):
         channels = None  # 教职工可见全部频道（含教师私有与私聊）
     else:
         part = db.get_participant(session_id, user["id"])
-        team = part["team"] if part else None
+        if part is None:
+            return jsonify(ok=False, error="not a participant of this session"), 403
+        team = part["team"]
         # 学生可见 global + 本队 + direct（随后按收发双方过滤私聊）
         channels = ["global", "direct"] + ([team] if team in ("red", "blue") else [])
     rows = db.chat_history(session_id, channels)
@@ -1836,6 +2059,20 @@ def api_session_params(session_id):
             if data["difficulty"] not in ("easy", "medium", "hard"):
                 return jsonify(ok=False, error="invalid difficulty")
             updates["difficulty"] = data["difficulty"]
+        if "time_limit_minutes" in data:
+            value = data["time_limit_minutes"]
+            if value in (None, ""):
+                updates["time_limit_minutes"] = None
+            else:
+                value = int(value)
+                if not 1 <= value <= 600:
+                    return jsonify(ok=False, error="time limit must be 1-600 minutes (or blank)")
+                updates["time_limit_minutes"] = value
+        if "patch_duration_seconds" in data:
+            value = int(data["patch_duration_seconds"])
+            if not 1 <= value <= 3600:
+                return jsonify(ok=False, error="patch duration must be 1-3600 seconds")
+            updates["patch_duration_seconds"] = value
         for key, lo, hi in (("max_simultaneous_targets", 1, 3),
                             ("tools_per_team", 3, 11),
                             ("security_strength", 1, 3),
@@ -1883,6 +2120,13 @@ def api_session_params(session_id):
               + ", ".join(f"{k.replace('_', ' ')} → {v if v is not None else 'unlimited'}"
                           for k, v in updates.items()),
               "system", user)
+    if "time_limit_minutes" in updates:
+        # 调整时限按新总时长减去已进行的课堂时间，不把已消耗时间重置。
+        elapsed = db.session_age_seconds(session_id)
+        remaining = None if updates["time_limit_minutes"] is None else max(
+            0, updates["time_limit_minutes"] * 60 - int(elapsed or 0))
+        db.set_time_remaining(session_id, remaining)
+        emit_event(session_id, "timer_update", {"remaining_seconds": remaining})
     emit_params(session_id)
     return jsonify(ok=True)
 
@@ -1891,6 +2135,8 @@ def api_session_params(session_id):
 @role_required("teacher", "dreemar_admin")
 def api_session_difficulty(session_id):
     data = request.get_json(silent=True) or {}
+    if not db.get_session(session_id):
+        return jsonify(ok=False, error="session not found"), 404
     difficulty = data.get("difficulty")
     if difficulty not in ("easy", "medium", "hard"):
         return jsonify(ok=False, error="invalid difficulty")
@@ -1898,6 +2144,7 @@ def api_session_difficulty(session_id):
     rt(session_id)["last_score_tick"] = 0.0
     user = current_user()
     applied = None
+    profile = sm.get_difficulty_profile(difficulty)
     # CMS-011 apply_profile=true 时按难度 profile 重设可调参数
     if data.get("apply_profile"):
         profile = sm.get_difficulty_profile(difficulty)
@@ -1906,11 +2153,11 @@ def api_session_difficulty(session_id):
             "security_strength", "recovery_speed", "hint_budget")}
         db.update_session_params(session_id, **applied)
         db.update_state(session_id, severity=profile["default_severity"])
-        emit_params(session_id)
-        db.log_event(session_id, user["id"], "severity_change", f"difficulty_{difficulty}",
+    emit_params(session_id)
+    db.log_event(session_id, user["id"], "severity_change", f"difficulty_{difficulty}",
                  json.dumps({"apply_profile": bool(data.get("apply_profile")),
                              "applied": applied,
-                             "default_severity": profile["default_severity"]}))
+                             "default_severity": profile["default_severity"] if data.get("apply_profile") else None}))
     db.write_audit(user["id"], user["username"], "difficulty_change", "session", session_id,
                    {"difficulty": difficulty, "applied": applied}, ip=request.remote_addr)
     emit_feed(session_id, f"Difficulty set to {difficulty.upper()}", "system", user)
@@ -2159,26 +2406,8 @@ def perform_attack(session_id, user, action, via_rogue=False):
 
     severity = sm.get_difficulty_profile(sess["difficulty"])["default_severity"]
     updates = {}
-    gateway_ok = True
 
-    if action == "power_attack":
-        gateway_ok = gw.fire_power_attack(severity)
-        updates["power_status"] = "under_attack"
-        updates["active_attack"] = "multi" if state["water_status"] == "under_attack" else "power"
-        updates["severity"] = severity
-        r["isolated"] = False
-    elif action == "water_attack":
-        gateway_ok = gw.fire_water_attack(severity)
-        updates["water_status"] = "under_attack"
-        updates["active_attack"] = "multi" if state["power_status"] == "under_attack" else "water"
-        updates["severity"] = severity
-        r["isolated"] = False
-    elif action == "multi_attack":
-        gateway_ok = gw.fire_multi_attack(severity)
-        updates.update(power_status="under_attack", water_status="under_attack",
-                       active_attack="multi", severity=severity)
-        r["isolated"] = False
-    elif action == "escalate":
+    if action == "escalate":
         idx = SEVERITIES.index(state["severity"]) if state["severity"] in SEVERITIES else 0
         updates["severity"] = SEVERITIES[min(idx + 1, len(SEVERITIES) - 1)]
     # network_breach / disrupt_comms etc.: narrative only — score + log
@@ -2186,9 +2415,43 @@ def perform_attack(session_id, user, action, via_rogue=False):
     if action in ("power_attack", "water_attack", "multi_attack"):
         # start the passive-scoring clock from the moment the attack lands
         r["last_score_tick"] = now
+        r["isolated"] = False
 
     if updates:
         db.update_state(session_id, **updates)
+
+    authority_results = []
+    authority_snapshot = None
+    gateway_ok = True
+    # 旧的 severity 仅保留计分/界面兼容；AR 等级只能来自统一权威服务。
+    for scenario in (("POWER", "WATER") if action == "multi_attack" else
+                     ("POWER",) if action == "power_attack" else
+                     ("WATER",) if action == "water_attack" else ()):
+        try:
+            result = authority.ingest({
+                "eventId": f"attack-{session_id}-{action}-{time.time_ns()}-{scenario}",
+                "sessionId": session_id, "scenario": scenario, "action": "SET_LEVEL",
+                "level": min(5, authority_snapshot["scenarios"][scenario]["level"] + 1)
+                    if authority_snapshot else
+                    min(5, authority.snapshot(session_id)["scenarios"][scenario]["level"] + 1),
+                "eventTime": authority.iso_utc(authority.utc_now()),
+                "source": "rogue" if via_rogue else "red", "actorId": user["id"],
+                "origin": "manual", "metadata": {"action": action},
+            }, actor=user)
+        except (authority.IncidentValidationError, authority.IncidentAuthorizationError,
+                authority.IncidentSessionError) as exc:
+            return incident_http_error(exc)[0].get_json()
+        authority_results.append(result)
+        authority_snapshot = result["snapshot"]
+        if not result["ok"]:
+            return {"ok": False, "error": result["reason"], "outcome": result["outcome"],
+                    "authoritative": authority_snapshot}
+    if authority_results and all(item["outcome"] == "ignored_level" for item in authority_results):
+        return {"ok": False, "error": "maximum Level 5 is already active",
+                "outcome": "ignored_level", "authoritative": authority_snapshot}
+    if authority_snapshot:
+        sync_results = publish_authority_snapshot(session_id, authority_snapshot)
+        gateway_ok = all(item["delivered"] for item in sync_results)
 
     db.log_scored_event(
         session_id, user["id"], "attack", action,
@@ -2206,9 +2469,10 @@ def perform_attack(session_id, user, action, via_rogue=False):
     emit_feed(session_id, f"{spec['label']} launched by {who}", "attack")
     _check_red_win(session_id)
 
-    result = {"ok": True, "red_score": state["red_score"], "blue_score": state["blue_score"]}
+    result = {"ok": True, "red_score": state["red_score"], "blue_score": state["blue_score"],
+              "authorityResults": authority_results, "authoritative": authority_snapshot}
     if not gateway_ok and action in ("power_attack", "water_attack", "multi_attack"):
-        result["warning"] = "gateway unreachable — AR effects were not triggered"
+        result["warning"] = "AR sync pending — CMS state is saved; presentation is not confirmed"
     return result
 
 
@@ -2229,14 +2493,7 @@ def perform_defence(session_id, user, action, via_rogue=False):
     if action == "isolate_system":
         r["isolated"] = True
     elif action == "emergency_response":
-        gateway_ok = gw.fire_clear()
-        updates.update(power_status="restored", water_status="restored",
-                       active_attack=None, severity="LOW")
         r["isolated"] = False
-    elif action == "restore_backup":
-        state = db.get_state(session_id)
-        if not state["active_attack"]:
-            updates.update(power_status="restored", water_status="restored")
     elif action == "patch_vulnerability":
         patch_secs = patch_window_seconds(sess)
         r["patch_until"] = time.time() + patch_secs
@@ -2244,6 +2501,31 @@ def perform_defence(session_id, user, action, via_rogue=False):
 
     if updates:
         db.update_state(session_id, **updates)
+
+    # 只有真正的缓解/清除动作改变权威场景；其余防守仍保持原计分与反馈。
+    authority_snapshot = None
+    if action in ("emergency_response", "restore_backup", "isolate_system", "recover_infra"):
+        policy, decrease_by = authority.defence_policy()
+        for scenario in authority.SCENARIOS:
+            try:
+                incident = authority.ingest({
+                    "eventId": f"defence-{session_id}-{action}-{time.time_ns()}-{scenario}",
+                    "sessionId": session_id, "scenario": scenario,
+                    "action": "CLEAR" if action == "emergency_response" else "DEFEND",
+                    "level": 0, "policy": policy, "decreaseBy": decrease_by,
+                    "eventTime": authority.iso_utc(authority.utc_now()),
+                    "source": "rogue" if via_rogue else "blue", "actorId": user["id"],
+                    "origin": "manual", "metadata": {"action": action},
+                }, actor=user)
+            except (authority.IncidentValidationError, authority.IncidentAuthorizationError,
+                    authority.IncidentSessionError) as exc:
+                return incident_http_error(exc)[0].get_json()
+            authority_snapshot = incident["snapshot"]
+            if not incident["ok"]:
+                return {"ok": False, "error": incident["reason"], "outcome": incident["outcome"],
+                        "authoritative": authority_snapshot}
+        sync_results = publish_authority_snapshot(session_id, authority_snapshot)
+        gateway_ok = all(item["delivered"] for item in sync_results)
 
     mult_key = "recovery_speed" if action in RECOVERY_ACTIONS else "security_strength"
     mult = STRENGTH_MULT.get(sess[mult_key] or 2, 1.0)
@@ -2262,9 +2544,14 @@ def perform_defence(session_id, user, action, via_rogue=False):
     })
     emit_feed(session_id, f"{spec['label']} by {user['display_name']}", "defence")
 
-    result = {"ok": True, "red_score": state["red_score"], "blue_score": state["blue_score"]}
-    if not gateway_ok and action == "emergency_response":
-        result["warning"] = "gateway unreachable — AR clear was not triggered"
+    result = {"ok": True, "red_score": state["red_score"], "blue_score": state["blue_score"],
+              "label": spec["label"], "red_delta": red_delta, "blue_delta": blue_delta,
+              "patch_seconds": patch_window_seconds(sess) if action == "patch_vulnerability" else 0,
+              "mitigation": ("Power and Water were cleared" if action == "emergency_response" else
+                             "Power and Water intensities were reduced" if action in ("restore_backup", "isolate_system", "recover_infra") else
+                             "Scores updated; incident intensity unchanged by this action")}
+    if not gateway_ok and authority_snapshot is not None:
+        result["warning"] = "CMS saved the authoritative defence; AR presentation is not confirmed"
     return result
 
 

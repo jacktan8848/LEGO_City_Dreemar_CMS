@@ -20,6 +20,23 @@
   </div>
 
   <div class="panel">
+    <div class="panel-title">Data Retention & Training Record Deletion <span class="badge">CMS-005 · 041</span></div>
+    <form id="retention-policy-form" class="stack-form">
+      <label for="retention-days">Default retention (days)</label>
+      <input id="retention-days" type="number" min="1" max="36500" value="{{ retention_days }}" required>
+      <button class="btn btn-primary" type="submit">Save policy and delete expired records</button>
+    </form>
+    <form id="retention-session-form" class="stack-form">
+      <label for="retention-session">Delete training records for one session</label>
+      <select id="retention-session" required><option value="">Choose a session</option>{% for s in sessions %}<option value="{{ s.id }}">#{{ s.id }} · {{ s.name }} · {{ s.status }}</option>{% endfor %}</select>
+      <button class="btn btn-danger" type="submit">Delete selected training records</button>
+    </form>
+    <p class="hintline">Deletes session events, chat and incident state. Accounts, audit history and retention deletion receipts are retained. This cannot be undone; create a backup first if required.</p>
+    <div id="retention-result" class="hintline" role="status"></div>
+    <button class="btn btn-ghosted" id="communication-history-open" type="button">View / export communication history</button>
+  </div>
+
+  <div class="panel">
     <div class="panel-title">Service Diagnostics</div>
     <button class="btn btn-ghosted" id="refresh-diagnostics">Refresh diagnostics</button>
     <table class="table" style="margin-top: 1rem;"><tbody>
@@ -103,6 +120,25 @@ document.querySelectorAll("[data-restore]").forEach(btn => btn.onclick = async (
   if (res.ok) { toast(res.message, "ok"); setTimeout(() => location.reload(), 1000); }
   else toast(res.error, "error");
 });
+
+document.getElementById("retention-policy-form").onsubmit = async e => {
+  e.preventDefault();
+  if (!confirm("Save the retention policy and delete expired training records? Accounts and audits are retained.")) return;
+  const res = await apiPost("/api/admin/retention", {retention_days: Number(document.getElementById("retention-days").value)});
+  document.getElementById("retention-result").textContent = res.ok
+    ? `Policy saved: ${res.retention_days} days. Affected sessions: ${res.affected_sessions.join(", ") || "none"}.`
+    : res.error;
+};
+document.getElementById("retention-session-form").onsubmit = async e => {
+  e.preventDefault();
+  const select = document.getElementById("retention-session");
+  const sid = Number(select.value);
+  if (!sid || !confirm(`Permanently delete training records for ${select.selectedOptions[0].textContent}? This cannot be undone.`)) return;
+  const res = await apiPost("/api/admin/retention", {session_id: sid});
+  document.getElementById("retention-result").textContent = res.ok
+    ? `Deleted training records for session ${res.affected_sessions.join(", ")}. Account and audit data were retained.`
+    : res.error;
+};
 
 document.getElementById("refresh-diagnostics").onclick = async () => {
   const r = await fetch("/api/admin/diagnostics");
