@@ -537,6 +537,20 @@ def m014_tv1_persistent_broadcast_queue(conn):
             PRIMARY KEY(cue_id,device_id,status)
         );
         """
+        )
+
+
+def m015_branding_config(conn):
+    """CMS-063：软件标题改为可配置，避免每次改名都要改源码重部署。
+
+    客户 2026-11-30 要求 CMS 软件标题改为 Techtroplois。默认值在此播种，
+    管理员后续可在 Administration → System Operations → Service Configuration
+    改写，不需要改代码（每次修改都会写审计日志）。
+    """
+    conn.execute(
+        "INSERT OR IGNORE INTO app_config (key, value, value_type, is_secret) "
+        "VALUES (?,?,?,?)",
+        ("app_title", "Techtroplois", "str", 0),
     )
 
 
@@ -556,6 +570,7 @@ _STEPS = [
     (12, "authoritative_incident_state", m012_authoritative_incident_state),
     (13, "authority_sequence_and_override", m013_authority_sequence_and_override),
     (14, "tv1_persistent_broadcast_queue", m014_tv1_persistent_broadcast_queue),
+    (15, "branding_config", m015_branding_config),
 ]
 
 

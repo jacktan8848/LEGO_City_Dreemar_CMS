@@ -12,6 +12,7 @@ import base64
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+import importlib
 import json
 import os
 import secrets
@@ -28,6 +29,11 @@ _CHAINING_MODE_GCM = "ChainingModeGCM"
 _OBJECT_LENGTH = "ObjectLength"
 _AUTH_TAG = "AuthTag"
 _NONCE = "Nonce"
+
+# 非 Windows 部署必须显式提供的加密后端模块名（见模块 docstring）。
+# 该模块需实现 encrypt(key: bytes, plaintext: bytes) -> (ciphertext, tag)
+# 与 decrypt(key: bytes, ciphertext: bytes, tag: bytes) -> plaintext。
+_CRYPTO_BACKEND_ENV = "CMS_CONFIG_CRYPTO"
 
 
 def _decode_key(encoded):
@@ -160,7 +166,50 @@ def _algorithm():
     return bcrypt, algorithm, size.value
 
 
+def _load_crypto_backend():
+    """加载 CMS_CONFIG_CRYPTO 指定的后端模块（非 Windows 必需）。
+
+    后端需提供两个函数，签名如下：
+        encrypt(key: bytes, plaintext: bytes, nonce: bytes) -> (ciphertext, tag)
+        decrypt(key: bytes, ciphertext: bytes, tag: bytes, nonce: bytes) -> plaintext
+
+    nonce 由本模块统一生成并写入密文格式（cmsgcm1:nonce|tag|ciphertext），
+    因此后端必须使用给定的 nonce，不能自行另生成，否则密文无法跨平台解密。
+    """
+    name = os.environ.get(_CRYPTO_BACKEND_ENV)
+    if not name:
+        raise RuntimeError(
+            f"{_CRYPTO_BACKEND_ENV} is required for encrypted config on non-Windows. "
+            "Set it to a module exposing encrypt(key, plaintext, nonce) and "
+            "decrypt(key, ciphertext, tag, nonce)."
+        )
+    try:
+        backend = importlib.import_module(name)
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{_CRYPTO_BACKEND_ENV}={name!r} could not be imported: {exc}"
+        ) from exc
+    for attr in ("encrypt", "decrypt"):
+        if not callable(getattr(backend, attr, None)):
+            raise RuntimeError(
+                f"{_CRYPTO_BACKEND_ENV}={name!r} must expose a callable {attr}()"
+            )
+    return backend
+
+
 def _crypt(plaintext, nonce, tag=None):
+    """AES-GCM 加解密。Windows 走系统 CNG，其他平台走 CMS_CONFIG_CRYPTO 后端。
+
+    两条路径产出完全相同的密文格式，可跨平台互换数据库。
+    """
+    if sys.platform != "win32":
+        backend = _load_crypto_backend()
+        key = load_key()
+        if tag is None:
+            ciphertext, out_tag = backend.encrypt(key, plaintext, nonce)
+            return ciphertext, out_tag
+        return backend.decrypt(key, plaintext, tag, nonce), tag
+
     bcrypt, algorithm, key_size = _algorithm()
     key = wt.HANDLE()
     nonce_buffer = _blob(len(nonce), nonce)

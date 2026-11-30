@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% block title %}Sign in — Lego City Training Console{% endblock %}
+{% block title %}Sign in — {{ app_title }}{% endblock %}
 {% block content %}
 <div class="login-wrap">
   <div class="login-card">
-    <div class="login-logo">Lego City Training</div>
+    <div class="login-logo">{{ app_title }}</div>
     <div class="login-sub">CYBER WAR GAMES · CLASSROOM CONSOLE</div>
     {% if error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
     <form method="post" autocomplete="off">

@@ -74,6 +74,27 @@ ROLE_HOME = {
 ATTACK_COOLDOWN = 10   # seconds between red team attack actions
 PATCH_WINDOW = 30      # seconds attacks are blocked after a patch
 
+# ─── Branding (CMS-063 app_config) ────────────────────────────────────
+# 客户 2026-11-30 要求把 CMS 软件标题改为 Techtroplois。标题改为可配置项，
+# 管理员可在 Administration → System Operations → Service Configuration 改写，
+# 不必再改源码重新部署；改写会写审计日志。
+DEFAULT_APP_TITLE = "Techtroplois"
+
+
+def _branding():
+    """读取可配置的软件标题；数据库不可用时退回默认值，绝不让页面 500。"""
+    try:
+        title = db.get_config("app_title", DEFAULT_APP_TITLE)
+    except Exception:
+        title = DEFAULT_APP_TITLE
+    return {"app_title": str(title or DEFAULT_APP_TITLE)}
+
+
+@app.context_processor
+def inject_branding():
+    return _branding()
+
+
 # Passive scoring speed: +1 red every N seconds while an attack is
 # active and undefended, by session difficulty.
 TICK_INTERVALS = {"easy": 10, "medium": 5, "hard": 3}
@@ -3303,7 +3324,7 @@ if __name__ == "__main__":
     socketio.start_background_task(ari_ticker)
     socketio.start_background_task(instruction_ticker)
     print("=" * 60)
-    print("  Dreemar CMS — Cyber War Games control room")
+    print(f"  {_branding()['app_title']} — Cyber War Games control room")
     cms_port = int(os.environ.get("CMS_PORT", "5000"))
     print(f"  http://0.0.0.0:{cms_port}   (gateway expected on :8080)")
     print("=" * 60)

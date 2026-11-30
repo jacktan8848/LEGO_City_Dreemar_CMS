@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Lego City Training Console{% endblock %}</title>
+  <title>{% block title %}{{ app_title }}{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body class="role-{{ session.get('role', 'anon') }}">
@@ -11,7 +11,7 @@
 
 {% if session.get('user_id') %}
 <nav class="topnav" aria-label="Main navigation">
-  <div class="brand">Lego City Training <span>Cyber War Games · Teaching Console</span></div>
+  <div class="brand">{{ app_title }} <span>Cyber War Games · Teaching Console</span></div>
   <div class="navlinks">
     {% if session.role in ('teacher', 'dreemar_admin') %}
       <a href="{{ url_for('teacher_dashboard') }}">Live Dashboard</a>

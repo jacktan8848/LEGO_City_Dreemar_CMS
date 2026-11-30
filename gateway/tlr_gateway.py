@@ -49,7 +49,7 @@ MQTT_QOS        = 0
 MQTT_KEEPALIVE  = 60
 
 HTTP_HOST       = "0.0.0.0"
-HTTP_PORT       = 8080
+HTTP_PORT       = int(os.environ.get("GATEWAY_PORT", "8080"))
 
 # Topics that map to electricity attacks
 POWER_TOPICS = {"station", "grid2", "coal", "wind"}
